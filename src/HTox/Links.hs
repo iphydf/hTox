@@ -10,7 +10,7 @@ import           Data.Char           (isAlphaNum, isAscii, isSpace)
 import           Data.Text           (Text)
 import qualified Data.Text           as Text
 
--- | Link text, and the address it opens.
+-- | Extract links as pairs of display text and target URL.
 findLinks :: Text -> [(Text, Text)]
 findLinks = go True
   where
@@ -27,7 +27,7 @@ web text
       Just (Text.break (\c -> isSpace c || c `elem` ("<>\"" :: String)) text)
   | otherwise = Nothing
 
--- | Name, @, and 2 or more labels.
+-- | Parse an e-mail address: name, @, and 2 or more labels.
 email :: Text -> Maybe (Text, Text)
 email text = do
   let (name, afterName) = Text.span (\c -> word c || c `elem` (".+-" :: String)) text
@@ -47,8 +47,7 @@ link candidate
     trimmed = trim candidate
     scheme = any (`Text.isPrefixOf` Text.toLower trimmed) ["http://", "https://"]
 
--- | Drops punctuation at the end, and closing brackets without an opening
--- one.
+-- | Strip trailing punctuation and unmatched closing brackets.
 trim :: Text -> Text
 trim l = case Text.unsnoc l of
   Just (rest, c)
@@ -57,7 +56,7 @@ trim l = case Text.unsnoc l of
     , Text.count (Text.singleton c) l > Text.count (Text.singleton o) l -> trim rest
   _ -> l
 
--- | Host has 2 or more labels, the last 2 without underscores.
+-- | Require at least two host labels with no underscores in the final two.
 hosted :: Text -> Bool
 hosted l = length labels >= 2 && all (\x -> not (Text.null x) && Text.all host x) labels
   && all (Text.all (/= '_')) (drop (length labels - 2) labels)
@@ -66,6 +65,6 @@ hosted l = length labels >= 2 && all (\x -> not (Text.null x) && Text.all host x
     labels = Text.splitOn "." (Text.takeWhile (`notElem` ("/?#:" :: String)) bare)
     host c = word c || c == '-'
 
--- | Like regex @\\w@.
+-- | Check whether a character matches the regex word class @\\w@.
 word :: Char -> Bool
 word c = isAscii c && (isAlphaNum c || c == '_')

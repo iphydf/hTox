@@ -10,7 +10,7 @@ mkdirSync(to, { recursive: true });
 
 const attribute = (element, name) => element.match(new RegExp(`android:${name}="([^"]*)"`))?.[1];
 
-// Android's #AARRGGBB (or #RRGGBB), as CSS.
+// Convert Android #AARRGGBB or #RRGGBB to CSS.
 const color = (value) => {
   if (!value || !value.startsWith("#")) return "currentColor";
   return value.length === 9 ? `#${value.slice(3)}${value.slice(1, 3)}` : value;

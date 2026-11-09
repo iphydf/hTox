@@ -1,13 +1,18 @@
--- | Sizes and colours from Material's theme. Text uses the platform
--- theme's colours unless it needs its own.
+{-# LANGUAGE StrictData #-}
+-- | Layout sizes, platform colours and text styles. Text inherits platform
+-- theme colours unless overridden.
 module HTox.Theme
   ( Theme (..)
-  , Palette (..)
   , theme
   , dp
+  , pixels
+  , onlineColour
+  , awayColour
+  , busyColour
+  , scrim
   ) where
 
-import           Data.Word     (Word8)
+import           Hatter        (SystemColors, SystemFonts, SystemStyle (..))
 import           Hatter.Widget (Color (..))
 
 data Theme = Theme
@@ -15,71 +20,37 @@ data Theme = Theme
     -- ^ Pixels per dp.
   , thScreenWidth :: Double
     -- ^ In pixels.
-  , thPalette     :: Palette
+  , thColors      :: SystemColors
+  , thFonts       :: SystemFonts
   } deriving (Eq, Show)
 
-data Palette = Palette
-  { pBackground :: Color
-  , pText       :: Color
-  , pBar        :: Color
-    -- ^ Behind the app bar.
-  , pMuted      :: Color
-    -- ^ Secondary text.
-  , pAccent     :: Color
-    -- ^ Field labels, unread counts.
-  , pOnAccent   :: Color
-  , pMine       :: Color
-    -- ^ Our message bubbles, the add and send buttons.
-  , pTheirs     :: Color
-    -- ^ Their message bubbles, the message field.
-  , pError      :: Color
-  , pOnline     :: Color
-  , pDivider    :: Color
-  , pScrim      :: Color
-    -- ^ Over the contacts while the drawer is open.
-  } deriving (Eq, Show)
-
-theme :: Double -> Double -> Bool -> Theme
-theme density width dark = Theme
-  { thDensity = if density > 0 then density else 1
+theme :: Double -> Double -> SystemStyle -> Theme
+theme density width style = Theme
+  { thDensity = pixels density 1
   , thScreenWidth = width
-  , thPalette = if dark then darkPalette else lightPalette
+  , thColors = ssColors style
+  , thFonts = ssFonts style
   }
 
 dp :: Theme -> Double -> Double
 dp t = (* thDensity t)
 
-lightPalette :: Palette
-lightPalette = Palette
-  { pBackground = rgb 0xf9 0xf9 0xff
-  , pText = rgb 0x1a 0x1c 0x20
-  , pBar = rgb 0xed 0xed 0xf4
-  , pMuted = rgb 0x44 0x47 0x4e
-  , pAccent = rgb 0x41 0x5f 0x91
-  , pOnAccent = rgb 0xff 0xff 0xff
-  , pMine = rgb 0xd6 0xe3 0xff
-  , pTheirs = rgb 0xe2 0xe2 0xe9
-  , pError = rgb 0xba 0x1a 0x1a
-  , pOnline = rgb 0x4c 0xaf 0x50
-  , pDivider = rgb 0xc4 0xc6 0xd0
-  , pScrim = Color 0 0 0 0x52
-  }
+-- | Convert dp to pixels using the given density or 1 when unknown.
+pixels :: Double -> Double -> Double
+pixels density size = size * if density > 0 then density else 1
 
-darkPalette :: Palette
-darkPalette = Palette
-  { pBackground = rgb 0x11 0x13 0x18
-  , pText = rgb 0xe2 0xe2 0xe9
-  , pBar = rgb 0x1d 0x20 0x24
-  , pMuted = rgb 0xc4 0xc6 0xd0
-  , pAccent = rgb 0xa8 0xc8 0xff
-  , pOnAccent = rgb 0x0a 0x30 0x5f
-  , pMine = rgb 0x1b 0x4a 0x7a
-  , pTheirs = rgb 0x33 0x35 0x3a
-  , pError = rgb 0xff 0xb4 0xab
-  , pOnline = rgb 0x4c 0xaf 0x50
-  , pDivider = rgb 0x44 0x47 0x4e
-  , pScrim = Color 0 0 0 0x52
-  }
+-- | Background colour for online indicators and answer buttons.
+onlineColour :: Color
+onlineColour = Color 0x3d 0xbb 0x5d 0xff
 
-rgb :: Word8 -> Word8 -> Word8 -> Color
-rgb r g b = Color r g b 0xff
+-- | Behind who is away.
+awayColour :: Color
+awayColour = Color 0xf2 0xb3 0x3d 0xff
+
+-- | Behind who is busy.
+busyColour :: Color
+busyColour = Color 0xe5 0x48 0x4d 0xff
+
+-- | Over the contacts while the drawer is open.
+scrim :: Color
+scrim = Color 0 0 0 0x52

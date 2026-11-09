@@ -1,6 +1,5 @@
-# A shell for building hTox's page with build.sh: GHC's wasm toolchain
-# (with Node.js for Hatter's host), libopus and libsodium for wasm32-wasi,
-# and monad-logger's source as the build takes it.
+# Shell for building the hTox web page with build.sh. Provides the GHC wasm
+# toolchain, Node.js for Hatter and wasm32-wasi libopus and libsodium.
 { pkgs ? import <nixpkgs> { } }:
 let
   ghcWasm = (builtins.getFlake "gitlab:haskell-wasm/ghc-wasm-meta/8079eb96bbc63823d99ad8acaff0765532625474?host=gitlab.haskell.org").packages.${pkgs.stdenv.hostPlatform.system};
@@ -10,7 +9,7 @@ let
   wasi = drv: flags: pkgs.stdenvNoCC.mkDerivation {
     pname = "${drv.pname}-wasm32-wasi";
     inherit (drv) version src;
-    nativeBuildInputs = [ ghcWasm.all_9_10 ];
+    nativeBuildInputs = [ ghcWasm.all_9_14 ];
     env.CFLAGS = "-O2 -fPIC";
     dontDisableStatic = true;
     configureFlags = [
@@ -23,27 +22,42 @@ let
     ] ++ flags;
   };
 
-  opus = wasi pkgs.libopus [
-    "--disable-doc"
-    "--disable-extra-programs"
-    "--disable-stack-protector"
-    "--disable-rtcd"
-    "--disable-intrinsics"
-  ];
+  # Opus comes from a git archive without a configure script. We cross
+  # compile the nixpkgs package, which uses Meson and brings the models.
+  opus = pkgs.libopus.overrideAttrs (old: {
+    pname = "libopus-wasm32-wasi";
+    nativeBuildInputs = old.nativeBuildInputs ++ [ ghcWasm.all_9_14 ];
+    mesonFlags = old.mesonFlags ++ [
+      "--cross-file=${pkgs.writeText "wasm32-wasi.ini" ''
+        [binaries]
+        c = 'wasm32-wasi-clang'
+        ar = 'llvm-ar'
+        ranlib = 'llvm-ranlib'
+
+        [built-in options]
+        c_args = ['-fPIC', '-fno-stack-protector']
+
+        [host_machine]
+        system = 'wasi'
+        cpu_family = 'wasm32'
+        cpu = 'wasm32'
+        endian = 'little'
+      ''}"
+      "-Ddefault_library=static"
+      "-Dextra-programs=disabled"
+      "-Dtests=disabled"
+      "-Dintrinsics=disabled"
+      "-Drtcd=disabled"
+    ];
+    doCheck = false;
+  });
   sodium = wasi pkgs.libsodium [
     "--disable-pie"
     "--disable-ssp"
     "--without-pthreads"
   ];
-  # monad-logger as the build takes it (monad-logger.patch).
-  monadLogger = pkgs.runCommand "monad-logger-0.3.42-for-wasm" { } ''
-    tar xzf ${pkgs.haskellPackages.monad-logger.src}
-    ${pkgs.gnupatch}/bin/patch -p0 < ${./monad-logger.patch}
-    mv monad-logger-0.3.42 $out
-  '';
 in
 pkgs.mkShell {
-  packages = [ ghcWasm.all_9_10 pkgs.pkg-config ];
-  PKG_CONFIG_LIBDIR = "${opus}/lib/pkgconfig:${sodium}/lib/pkgconfig";
-  MONAD_LOGGER = monadLogger;
+  packages = [ ghcWasm.all_9_14 pkgs.pkg-config ];
+  PKG_CONFIG_LIBDIR = "${pkgs.lib.getDev opus}/lib/pkgconfig:${sodium}/lib/pkgconfig";
 }

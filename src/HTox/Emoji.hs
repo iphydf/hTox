@@ -1,5 +1,5 @@
--- | Messages of only a few emoji show large, like in Signal. GHC has no
--- emoji property, so we list the ranges here.
+-- | Render short emoji-only messages larger. GHC lacks Unicode emoji
+-- properties. List the codepoint ranges here.
 module HTox.Emoji
   ( emojiOnly
   ) where
@@ -11,7 +11,7 @@ import qualified Data.Text as Text
 maxEmoji :: Int
 maxEmoji = 3
 
--- | 1 to 'maxEmoji' emoji, nothing else.
+-- | Check if the text is 1 to 'maxEmoji' emoji and nothing else.
 emojiOnly :: Text -> Bool
 emojiOnly = go 0 . map ord . Text.unpack
   where
@@ -20,7 +20,7 @@ emojiOnly = go 0 . map ord . Text.unpack
       | n >= maxEmoji = False
       | otherwise = maybe False (go (n + 1)) (emoji cs)
 
--- | Rest after 1 emoji at the start.
+-- | Strip one leading emoji and return the remaining codepoints.
 emoji :: [Int] -> Maybe [Int]
 emoji cs = case cs of
   -- Flag (2 regional indicators).
@@ -60,7 +60,7 @@ pictographic c = c >= 0x1f000 && c <= 0x1faff && not (c >= 0x1f1e6 && c <= 0x1f1
        , (0x2b1b, 0x2b1c), (0x2b50, 0x2b50), (0x2b55, 0x2b55), (0x3030, 0x3030), (0x303d, 0x303d)
        , (0x3297, 0x3297), (0x3299, 0x3299) ]
 
--- | Without the presentation selector.
+-- | Check if a pictograph shows as emoji without the presentation selector.
 presentsAsEmoji :: Int -> Bool
 presentsAsEmoji c
   | c >= 0x1f000 = c `notElem` [0x1f170, 0x1f171, 0x1f17e, 0x1f17f, 0x1f202, 0x1f237, 0x1f321]

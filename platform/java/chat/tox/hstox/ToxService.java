@@ -27,7 +27,7 @@ public class ToxService extends Service {
 
     private static final String CHANNEL = "connection";
     private static final int NOTIFICATION = 1;
-    /** Whether call audio is running. */
+    /** True while call audio is running. */
     private volatile boolean calling;
 
     @Override

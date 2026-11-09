@@ -1,5 +1,6 @@
 {-# LANGUAGE LambdaCase        #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE StrictData        #-}
 -- | App state, how events change it, and the commands for Tox. Pure, so we
 -- can test all the UI logic off the device.
 module HTox.Model
@@ -23,6 +24,8 @@ module HTox.Model
   , chatIdError
   , Member (..)
   , GroupEntry (..)
+  , GroupFile (..)
+  , groupFileName
   , Happening (..)
   , Invite (..)
   , groupMuted
@@ -49,14 +52,16 @@ module HTox.Model
   , autoAccepted
   , AccountSettings (..)
   , DeviceSettings (..)
+  , Toxcore (..)
   , preview
-  , quoted
+  , replied
   , forwardable
   , copiedText
   , callText
   , duration
   , interrupted
   , linkError
+  , pairingLink
   , Delivery (..)
   , Profile (..)
   , ProfileId (..)
@@ -73,6 +78,8 @@ module HTox.Model
   , PhoneCall (..)
   , ringTimeout
   , Screen (..)
+  , openChat
+  , restartsTox
   , Client (..)
   , Model (..)
   , Event (..)
@@ -95,56 +102,76 @@ module HTox.Model
   , groupNotifications
   , missedCalls
   , callHistory
+  , callsShown
   ) where
 
-import           Data.Bifunctor       (first)
-import qualified Data.ByteString      as BS
-import           Data.Char            (isHexDigit)
-import           Data.List            (sortOn)
-import           Data.Map.Strict      (Map)
-import qualified Data.Map.Strict      as Map
-import           Data.Maybe           (fromMaybe, isJust, isNothing,
-                                       listToMaybe)
-import           Data.Ord             (Down (..))
-import           Data.Set             (Set)
-import qualified Data.Set             as Set
-import           Data.Text            (Text)
-import qualified Data.Text            as Text
-import qualified Data.Text.Encoding   as Text
-import           Data.Time            (UTCTime)
-import           Data.Word            (Word64)
-import           Text.Read            (readMaybe)
-import qualified Tox.Application.Tox  as Tox
+import           Data.Bifunctor            (first)
+import qualified Data.ByteString           as BS
+import           Data.Char                 (isHexDigit)
+import           Data.Containers.ListUtils (nubOrdOn)
+import           Data.List                 (sortOn)
+import           Data.Map.Strict           (Map)
+import qualified Data.Map.Strict           as Map
+import           Data.Maybe                (fromMaybe, isJust, isNothing,
+                                            listToMaybe)
+import           Data.Ord                  (Down (..))
+import           Data.Set                  (Set)
+import qualified Data.Set                  as Set
+import           Data.Text                 (Text)
+import qualified Data.Text                 as Text
+import qualified Data.Text.Encoding        as Text
+import           Data.Time                 (UTCTime)
+import           Data.Word                 (Word64)
+import           Text.Read                 (readMaybe)
+import qualified Tox.Application.Tox       as Tox
 import           Tox.Client
-import qualified Tox.Client.Debug     as Debug
-import qualified Tox.Client.Linked    as Linked
-import           Tox.Client.Locations (location)
-import           Tox.Client.Relays    (relayed, relayedNames)
+import qualified Tox.Client.Debug          as Debug
+import qualified Tox.Client.Home           as Home
+import qualified Tox.Client.Linked         as Linked
+import           Tox.Client.Locations      (location)
+import           Tox.Client.Relays         (relayed, relayedNames)
 import           Tox.Client.Types
-import qualified Tox.Client.Update    as Client
-import           Tox.Client.Update    (Command (..), forwardable, interrupted,
-                                       memberByKey, quoted)
-import qualified Tox.Sync.Pairing     as Pairing
+import qualified Tox.Client.Update         as Client
+import           Tox.Client.Update         (Command (..), forwardable,
+                                            interrupted, memberByKey, replied)
+import qualified Tox.Sync.Pairing          as Pairing
 
--- | Text for the chat list and notifications. Actions get the name in front.
-preview :: Text -> Message -> Text
-preview name m = case (messageCall m, messageFile m) of
+-- | Format preview text for chat lists and notifications using
+-- 'contactHideAfterZero'. Action messages prefix the sender name.
+preview :: Bool -> Text -> Message -> Text
+preview hide name m = case (messageCall m, messageFile m) of
   (Just record, _) -> callText (messageMine m) record
-  (_, Just _)      -> "\x1F4CE " <> messageText m
-  _ | messageKind m == Tox.MessageAction -> "* " <> name <> " " <> messageText m
-    | Just _ <- location (messageText m) -> "\x1F4CD Location"
-    | otherwise -> messageText m
+  (_, Just _)      -> "\x1F4CE " <> text
+  _ | messageKind m == Tox.MessageAction -> "* " <> name <> " " <> text
+    | Just _ <- location text -> "\x1F4CD Location"
+    | otherwise -> text
+  where text = shownText hide (messageText m)
 
-copiedText :: Client -> ContactId -> [MessageId] -> Text
-copiedText client cid is = case [m | m <- messages, messageId m `elem` is, isNothing (messageCall m)] of
-  [m] -> messageText m
-  ms  -> Text.intercalate "\n" [whose m <> ": " <> messageText m | m <- ms]
+copiedText :: Client -> Client.Chat -> [MessageId] -> Text
+copiedText client chat is = case said of
+  [(_, text)] -> text
+  _           -> Text.intercalate "\n" [whose <> ": " <> text | (whose, text) <- said]
   where
-    contact = Map.lookup cid (clientContacts client)
-    messages = maybe [] contactMessages contact
-    whose m
-      | messageMine m = profileNickname (clientProfile client)
-      | otherwise = maybe "" (contactLabel cid) contact
+    said = case chat of
+      Client.FriendChat cid ->
+        let contact = Map.lookup cid (clientContacts client)
+            whose m
+              | messageMine m = profileNickname (clientProfile client)
+              | otherwise = maybe "" (contactLabel cid) contact
+        in [ (whose m, shownText (maybe False contactHideAfterZero contact) (messageText m))
+           | m <- maybe [] contactMessages contact, messageId m `elem` is, isNothing (messageCall m) ]
+      Client.GroupChat gid -> case Map.lookup gid (clientGroups client) of
+        Nothing -> []
+        Just g ->
+          let ours = groupNick (clientProfile client)
+              -- Match relayed messages by relayed name.
+              whoSaid e = case entryWhat e of
+                Said (Just m) _ body _ _ -> Just (uttered (clientProfile client) g m (shownText False body))
+                Said Nothing _ body _ _  -> Just (ours, shownText False body)
+                PrivateFrom m _ body     -> Just (memberLabel m, shownText False body)
+                PrivateTo _ _ body _     -> Just (ours, shownText False body)
+                _                        -> Nothing
+          in [ said' | e <- groupEntries g, entryId e `elem` is, Just said' <- [whoSaid e] ]
 
 callText :: Bool -> CallRecord -> Text
 callText mine record =
@@ -156,28 +183,22 @@ callText mine record =
       | mine = "Outgoing"
       | otherwise = "Incoming"
 
--- | Minutes and seconds, e.g. 3:07.
+-- | Format minutes and seconds, e.g. 3:07.
 duration :: Int -> Text
 duration seconds = Text.pack (show (seconds `div` 60)) <> ":" <> Text.justifyRight 2 '0' (Text.pack (show (seconds `mod` 60)))
 
 contactLabel :: ContactId -> Contact -> Text
 contactLabel (ContactId key) contact = fromMaybe (Text.take 8 key) (contactName contact)
 
--- | Latest chat first, then those without messages by name.
+-- | Sort the contacts: latest chat first, then those without messages by name.
 contactOrder :: Client -> [(ContactId, Contact)]
 contactOrder = sortOn latest . Map.toList . clientContacts
   where
     latest (cid, c) =
       (Down (messageTime <$> listToMaybe (reverse (contactMessages c))), Text.toCaseFold (contactLabel cid c))
 
-memberLabel :: Member -> Text
-memberLabel m
-  | not (Text.null (memberName m)) = memberName m
-  | not (Text.null (memberKey m)) = Text.take 8 (memberKey m)
-  | otherwise = "Someone"
-
--- | Sender and text to show. Messages of the relay bot show as "Name via
--- Bot".
+-- | Get the sender and text to show. Messages of the relay bot show as "Name
+-- via Bot".
 uttered :: Profile -> Group -> Member -> Text -> (Text, Text)
 uttered profile g = utter
   where
@@ -186,23 +207,23 @@ uttered profile g = utter
       Just (name, said) | Just (memberKey who) == groupRelayBot g -> (name <> " via " <> memberLabel who, said)
       _ -> (memberLabel who, text)
 
--- | Names of everyone who isn't relayed, us included, so we can tell where a
--- relayed name ends.
+-- | List all non-relayed participant names including our own. This lets us
+-- detect where a relayed sender name ends.
 speakers :: Profile -> Group -> [Text]
 speakers profile g = Set.toList $ Set.fromList $ groupNick profile
-  : [memberLabel m | GroupEntry _ (Said (Just m) _ _ _) _ <- groupEntries g, Just (memberKey m) /= groupRelayBot g]
+  : [memberLabel m | GroupEntry _ (Said (Just m) _ _ _ _) _ <- groupEntries g, Just (memberKey m) /= groupRelayBot g]
 
--- | Members who said anything, with how many of their messages look relayed
--- and how many there are. Likeliest bot first.
+-- | Count total and relayed-looking messages per speaking member. Sort with the
+-- most likely relay bot first.
 relayCounts :: Group -> [(Member, Int, Int)]
 relayCounts g = sortOn (\(m, r, n) -> (Down r, Down n, memberLabel m)) $ Map.elems $ Map.fromListWith add
-  [ (memberKey m, (m, fromEnum (isJust (relayed [] text)), 1)) | GroupEntry _ (Said (Just m) _ text _) _ <- groupEntries g ]
+  [ (memberKey m, (m, fromEnum (isJust (relayed [] (shownText False text))), 1)) | GroupEntry _ (Said (Just m) _ text _ _) _ <- groupEntries g ]
   where add (m, r, n) (_, r', n') = (m, r + r', n + n')
 
--- | Names the relay bot relayed, with the last time, latest first.
+-- | Return bot-relayed names with last seen timestamps in newest-first order.
 relayedThrough :: Profile -> Group -> [(Text, UTCTime)]
 relayedThrough profile g = relayedNames (speakers profile g)
-  [ (time, text) | GroupEntry time (Said (Just m) _ text _) _ <- groupEntries g, Just (memberKey m) == groupRelayBot g ]
+  [ (time, shownText False text) | GroupEntry time (Said (Just m) _ text _ _) _ <- groupEntries g, Just (memberKey m) == groupRelayBot g ]
 
 foundingError :: Founding -> Text -> Maybe Text
 foundingError founding name
@@ -224,7 +245,7 @@ kindName = \case
   TextConference  -> "conference"
   AudioConference -> "audio conference"
 
--- | Conferences start without a name.
+-- | Get the label of a group. Conferences start without a name.
 groupLabel :: Group -> Text
 groupLabel g = nameOr (groupName g) (groupKind g)
 
@@ -242,7 +263,7 @@ capitalised word = Text.toUpper (Text.take 1 word) <> Text.drop 1 word
 data ChatRow = FriendRow ContactId Contact | GroupRow GroupId Group
   deriving (Eq, Show)
 
--- | Latest chat first, then those without messages by name.
+-- | Sort the chats: latest chat first, then those without messages by name.
 chatOrder :: Client -> [ChatRow]
 chatOrder client = sortOn latest $
   [FriendRow cid c | (cid, c) <- Map.toList (clientContacts client)]
@@ -266,7 +287,7 @@ awayName = \case
 connectionText :: Connection -> Text
 connectionText = \case
   Offline -> "Connecting\x2026"
-  ViaTcp  -> "Online through a relay"
+  ViaTcp  -> "Online via TCP relay"
   ViaUdp  -> "Online"
 
 -- | What the other profiles show of one, as in their drawer.
@@ -284,7 +305,7 @@ profileSummary :: UTCTime -> Client -> ProfileSummary
 profileSummary now client = ProfileSummary
   { summaryName = profileNickname (clientProfile client)
   , summaryKey = Text.take 64 (profileToxId (clientProfile client))
-  , summaryAvatar = (`Map.lookup` clientAvatars client) =<< clientAvatar client
+  , summaryAvatar = ownAvatar client
   , summaryConnection = clientConnection client
   , summaryUnread = sum [contactUnread c | c <- Map.elems (clientContacts client), not (muted now c)]
       + sum [groupUnread g | g <- Map.elems (clientGroups client), not (groupMuted now g)]
@@ -302,7 +323,8 @@ data PhoneCall = PhoneCall
     -- ^ The user went back to the chats (with a banner to return).
   } deriving (Eq, Show)
 
--- | Video calls start on the loudspeaker (the phone isn't at the ear).
+-- | Create initial call audio state. Video calls start on speakerphone because
+-- users view the screen.
 phoneCall :: Bool -> PhoneCall
 phoneCall video = PhoneCall (if video then Speaker else Earpiece) [Earpiece, Speaker] False False
 
@@ -310,8 +332,8 @@ data Screen
   = Contacts
   | Chat ContactId
   | Details ContactId
-  | Forward ContactId [MessageId]
-  | MessageInfo ContactId MessageId
+  | Forward Client.Chat [MessageId]
+  | MessageInfo Client.Chat MessageId
   | CallsScreen
   | ProfileScreen
   | SettingsScreen
@@ -330,6 +352,10 @@ data Screen
   | GroupSettingsScreen GroupId
   | LinkScreen
     -- ^ Linking to an account on another device, by its pairing link.
+  | UnlockScreen
+    -- ^ The password of a .tox file being imported.
+  | DevicesScreen
+    -- ^ Manage linked account devices and pair new devices.
   | BackupScreen
   | DebugScreen
     -- ^ Where time and memory go.
@@ -342,7 +368,7 @@ data Model = Model
     -- ^ Whether the app is in front of the user.
   , modelDrawer        :: Bool
   , modelPassword      :: Text
-    -- ^ Of the invite open, or the public group to join.
+    -- ^ Of the open invite, or the public group to join.
   , modelTopic         :: Text
     -- ^ As edited until applied.
   , modelFounding      :: Founding
@@ -357,6 +383,10 @@ data Model = Model
   , modelNickname      :: Text
     -- ^ As edited on the profile screen until applied, like the status.
   , modelStatus        :: Text
+  , modelDeviceName    :: Text
+    -- ^ The device name as edited on the profile screen.
+  , modelDevice        :: Text
+    -- ^ Editable display name for this device shown to other linked devices.
   , modelAddress       :: Text
   , modelRequest       :: Text
   , modelAddError      :: Maybe Text
@@ -384,6 +414,8 @@ data Model = Model
     -- ^ Measured last, while the debug screen is open.
   , modelBackup        :: Set ProfileId
   , modelPhoneCall     :: PhoneCall
+  , modelCalls         :: [(ContactId, Message)]
+    -- ^ Recent calls loaded when the Calls tab last opened.
   } deriving (Eq, Show)
 
 phoned :: (PhoneCall -> PhoneCall) -> Model -> Model
@@ -394,10 +426,11 @@ data Event
   | Open Screen
   | Back
   | OpenDrawer
-  | DraftChanged Text
+  | DraftChanged Text UTCTime
   | Send UTCTime
   | NicknameChanged Text
   | StatusChanged Text
+  | DeviceNameChanged Text
   | ApplyProfile
   | AddressChanged Text
   | RequestChanged Text
@@ -418,7 +451,7 @@ data Event
   | ProxyHostChanged Text
   | ProxyPortChanged Text
   | ApplyProxy
-  | Attach FilePath Text Word64 BS.ByteString
+  | Attach UTCTime FilePath Text Word64 BS.ByteString
     -- ^ Picked for the open chat: path of our copy, name, size and a new
     -- file ID.
   | ShareLocation Double Double
@@ -452,9 +485,10 @@ data Event
   | ApplyGroupSettings
   | LinkEdited Text
   | ToggleBackup ProfileId
+  | CallsLoaded [(ContactId, Message)]
   deriving (Eq, Show)
 
--- | Proxy as edited, or why it's wrong.
+-- | Get the proxy as edited, or why it's wrong.
 editedProxy :: Model -> Either Text (Maybe Tox.Proxy)
 editedProxy model = case modelProxyKind model of
   Nothing -> Right Nothing
@@ -482,10 +516,11 @@ requestError request
   | BS.length (Text.encodeUtf8 (Text.strip request)) > Tox.maxFriendRequestLength = Just "The message is too long"
   | otherwise = Nothing
 
-profileError :: Text -> Text -> Maybe Text
-profileError nickname status
+profileError :: Text -> Text -> Text -> Maybe Text
+profileError nickname status device
   | bytes nickname > Tox.maxNameLength = Just "The nickname is too long"
   | bytes status > Tox.maxStatusMessageLength = Just "The status message is too long"
+  | bytes device > Tox.maxNameLength = Just "The device's name is too long"
   | otherwise = Nothing
   where bytes = BS.length . Text.encodeUtf8 . Text.strip
 
@@ -509,6 +544,8 @@ initial = Model
   , modelGroupPassword = ""
   , modelNickname = profileNickname profile
   , modelStatus = profileStatus profile
+  , modelDeviceName = ""
+  , modelDevice = ""
   , modelAddress = ""
   , modelRequest = requestMessage profile
   , modelAddError = Nothing
@@ -526,6 +563,7 @@ initial = Model
   , modelBackup = Set.empty
   , modelDebug = Nothing
   , modelPhoneCall = phoneCall False
+  , modelCalls = []
   }
   where profile = clientProfile initialClient
 
@@ -534,8 +572,12 @@ initial = Model
 chatPage :: Int
 chatPage = 100
 
--- | The open chat and its oldest message here, if the store has earlier
--- ones.
+-- | The number of calls that the Calls tab lists, from the store.
+callsShown :: Int
+callsShown = 100
+
+-- | Return the open chat and oldest loaded message when earlier history exists
+-- in storage.
 pageBefore :: Model -> Maybe (Client.Chat, MessageId)
 pageBefore model = case modelScreen model of
   Chat cid | Just c <- Map.lookup cid (clientContacts client), contactEarlier c, m : _ <- contactMessages c ->
@@ -558,13 +600,18 @@ update event model = measuring . leaving $ case event of
         (GroupChat a, GroupDetails b) | a == b -> modelPrivateTo model
         _                                      -> Nothing }
   LinkEdited link -> only model { modelLink = link, modelNotice = Nothing }
+  CallsLoaded loaded -> only model { modelCalls = loaded }
   ToggleBackup pid -> only model
     { modelBackup = (if Set.member pid (modelBackup model) then Set.delete else Set.insert) pid (modelBackup model) }
-  Back -> only $ fromMaybe model (back model { modelNotice = Nothing })
+  Back -> reading $ fromMaybe model (back model { modelNotice = Nothing })
   Notify notice -> only model { modelNotice = Just notice }
   ShareLocation latitude longitude -> staging (StagedPlace latitude longitude) model { modelNotice = Nothing }
   OpenDrawer -> only model { modelDrawer = True }
-  DraftChanged draft -> maybe (only model) (\chat -> told (Client.SetDraft chat draft) model) (openChat model)
+  DraftChanged draft time -> case openChat model of
+    Just chat@(Client.FriendChat cid) | not (Text.null (Text.strip draft)) ->
+      let (drafted, commands) = told (Client.SetDraft chat draft) model
+      in (commands <>) <$> told (Client.Typing cid time) drafted
+    chat -> maybe (only model) (\c -> told (Client.SetDraft c draft) model) chat
   Send time -> case openChat model of
     Just chat@(Client.GroupChat gid)
       | Just key <- modelPrivateTo model ->
@@ -575,9 +622,14 @@ update event model = measuring . leaving $ case event of
     Nothing -> only model
   NicknameChanged nickname -> only model { modelNickname = nickname }
   StatusChanged status -> only model { modelStatus = status }
+  DeviceNameChanged name -> only model { modelDeviceName = name }
   ApplyProfile
-    | Nothing <- profileError (modelNickname model) (modelStatus model) ->
-        told (Client.ChangeProfile (modelNickname model) (modelStatus model)) model
+    | Nothing <- profileError (modelNickname model) (modelStatus model) (modelDeviceName model) ->
+        let (changed, commands) = told (Client.ChangeProfile (modelNickname model) (modelStatus model)) model
+            name = Text.strip (modelDeviceName model)
+        in if maybe True ((== name) . Linked.deviceName (modelDevice model)) (clientLinked client)
+             then (changed, commands)
+             else (commands ++) <$> told (Client.NameDevice (if name == modelDevice model then "" else name)) changed
     | otherwise -> only model
   AddressChanged address -> only model { modelAddress = withoutScheme (Text.strip address), modelAddError = Nothing }
   RequestChanged request -> only model { modelRequest = request }
@@ -596,18 +648,23 @@ update event model = measuring . leaving $ case event of
     | away -> only model { modelAway = True }
     | otherwise -> reading model { modelAway = False, modelUnseen = 0 }
   JumpToEnd -> only model { modelJump = modelJump model + 1, modelUnseen = 0 }
-  Reply i -> case modelScreen model of
-    Chat cid -> told (Client.ReplyTo cid i) model { modelSelected = Set.empty }
-    _        -> only model
-  CancelReply -> case modelScreen model of
-    Chat cid -> told (Client.CancelReply cid) model
-    _        -> only model
+  Reply i -> case openChat model of
+    Just chat -> told (Client.ReplyTo chat i) model { modelSelected = Set.empty }
+    Nothing   -> only model
+  CancelReply -> case openChat model of
+    Just chat -> told (Client.CancelReply chat) model
+    Nothing   -> only model
   ForwardTo target time -> case modelScreen model of
     Forward source is | Map.member target (clientContacts client) ->
       told (Client.Forward source is target time) model { modelScreen = Chat target, modelSelected = Set.empty }
     _ -> only model
-  Attach path name size fileId -> case modelScreen model of
+  Attach time path name size fileId -> case modelScreen model of
     Chat _ -> staging (StagedFile path name size fileId) model
+    GroupChat _ | Just why <- groupFileNotice (Client.groupFiles client) ->
+      (model { modelNotice = Just why }, [ForgetFile path])
+    -- Share immediately because groups do not stage outgoing files.
+    GroupChat gid -> let (m, commands) = told (Client.WroteGroupFile gid time path name size) model
+                     in (m { modelJump = modelJump m + 1, modelUnseen = 0 }, commands)
     -- The user left the chat while picking, so drop the copy.
     _      -> (model, [ForgetFile path])
   StartCall time camera -> case modelScreen model of
@@ -696,7 +753,7 @@ update event model = measuring . leaving $ case event of
       | Text.toLower (Text.take 4 a) == "tox:" = Text.drop 4 a
       | otherwise = a
 
--- | Let the client have it, then follow it on screen.
+-- | Pass an event to the client and update the UI state.
 told :: Client.Event -> Model -> (Model, [Command])
 told event model = (calling (followed event model model { modelClient = client }), commands)
   where
@@ -716,7 +773,8 @@ followed event old new = case event of
   Client.Measured report -> new { modelDebug = Just report }
   Client.AddFailed address reason -> new { modelScreen = AddContact, modelAddress = address, modelAddError = Just (notAdded reason) }
   Client.Received cid _ _ _ -> unseen (Chat cid)
-  Client.GroupReceived gid _ _ _ _ -> unseen (GroupChat gid)
+  Client.GroupReceived gid _ _ _ _ _ -> unseen (GroupChat gid)
+  Client.GroupFileShared gid _ _ _ _ -> unseen (GroupChat gid)
   Client.PrivateReceived gid _ _ _ _ -> unseen (GroupChat gid)
   Client.CallElsewhere _
     | Just c <- clientCall (modelClient old), callPhase c /= Ringing -> new { modelNotice = Just "Another profile has a call" }
@@ -730,6 +788,14 @@ followed event old new = case event of
     unseen screen
       | modelScreen new == screen && modelAway new = new { modelUnseen = modelUnseen new + 1 }
       | otherwise = new
+
+-- | Get the notice for a linked profile that can't share a file in a group
+-- now.
+groupFileNotice :: Client.GroupFiles -> Maybe Text
+groupFileNotice = \case
+  Client.SharesGroupFiles -> Nothing
+  Client.HomeNotHeardFrom -> Just "Your home hasn't connected yet"
+  Client.HomeTakesNoFiles -> Just "Your home can't send files to groups"
 
 refused :: Client.Refusal -> Text
 refused = \case
@@ -754,6 +820,7 @@ viewing model = Client.Viewing
   , Client.viewingShown = modelShown model
   , Client.viewingEnd = not (modelAway model)
   , Client.viewingPage = chatPage
+  , Client.viewingDevice = modelDevice model
   }
 
 openChat :: Model -> Maybe Client.Chat
@@ -761,6 +828,21 @@ openChat model = case modelScreen model of
   Chat cid      -> Just (Client.FriendChat cid)
   GroupChat gid -> Just (Client.GroupChat gid)
   _             -> Nothing
+
+-- | Check if going back from the settings starts Tox again, with network
+-- settings that Tox didn't start with. Tox only takes them at the start. Not
+-- during a call, which that would end.
+restartsTox :: DeviceSettings -> Model -> Bool
+restartsTox started model = modelScreen model == SettingsScreen && isNothing (clientCall client)
+  && network started /= network (clientDevice client)
+  where
+    client = modelClient model
+    network d = d { settingStay = False }
+
+chatScreen :: Client.Chat -> Screen
+chatScreen = \case
+  Client.FriendChat cid -> Chat cid
+  Client.GroupChat gid  -> GroupChat gid
 
 linkError :: Text -> Maybe Text
 linkError link
@@ -771,9 +853,14 @@ linkError link
 privateGone :: Text
 privateGone = "They have left the group, so nothing was sent"
 
--- | Member the draft goes to privately, while they're in the group.
+-- | Look up the private message recipient if still present in the group.
 privateMember :: Model -> Group -> Maybe (Tox.PeerId, Member)
 privateMember model g = (`memberByKey` g) =<< modelPrivateTo model
+
+-- | Build the device pairing URI while an active pairing code exists.
+pairingLink :: Model -> Maybe Text
+pairingLink model = (\code -> "tox:" <> profileToxId (clientProfile (modelClient model)) <> "?pair=" <> code)
+  <$> (Home.homePairing =<< clientHome (modelClient model))
 
 opened :: Screen -> Model -> Model
 opened screen model = case screen of
@@ -786,11 +873,13 @@ opened screen model = case screen of
     Nothing -> model
   JoinGroupScreen -> model { modelChatId = "", modelPassword = "" }
   LinkScreen -> model { modelLink = "" }
+  UnlockScreen -> model { modelPassword = "" }
   BackupScreen -> model { modelBackup = Set.fromList (map accountId (modelProfiles model)) }
   DebugScreen -> model { modelDebug = Nothing }
   ProfileScreen -> model
     { modelNickname = profileNickname (clientProfile client)
     , modelStatus = profileStatus (clientProfile client)
+    , modelDeviceName = maybe "" (Linked.deviceName (modelDevice model)) (clientLinked client)
     }
   ProxyScreen ->
     let proxy = settingProxy (clientDevice client)
@@ -808,7 +897,7 @@ opened screen model = case screen of
   where
     client = modelClient model
 
--- | What the client holds that may grow, for the debug screen.
+-- | Count unbounded client collections for the debug screen.
 clientHolds :: Client -> [(Text, Int)]
 clientHolds client =
   [ ("contacts", Map.size (clientContacts client))
@@ -821,8 +910,10 @@ clientHolds client =
   , ("staged", sum (map length (Map.elems (clientStaged client))))
   ]
   ++ maybe [] Linked.linkedHolds (clientLinked client)
+  ++ maybe [] Home.homeHolds (clientHome client)
 
--- | Nothing on the contacts screen (Back leaves the app).
+-- | Go back a screen. Return 'Nothing' on the contacts screen (Back leaves the
+-- app).
 back :: Model -> Maybe Model
 back model
   -- Can't hide a ringing call. Others go behind a banner.
@@ -837,28 +928,35 @@ back model
   | TopicScreen gid <- modelScreen model = Just model { modelScreen = GroupDetails gid }
   | InviteFriendsScreen gid <- modelScreen model = Just model { modelScreen = GroupDetails gid }
   | GroupSettingsScreen gid <- modelScreen model = Just model { modelScreen = GroupDetails gid }
-  | Forward cid _ <- modelScreen model = Just model { modelScreen = Chat cid }
-  | MessageInfo cid _ <- modelScreen model = Just model { modelScreen = Chat cid }
+  | Forward chat _ <- modelScreen model = Just model { modelScreen = chatScreen chat }
+  | MessageInfo chat _ <- modelScreen model = Just model { modelScreen = chatScreen chat }
   | modelScreen model == ProxyScreen = Just model { modelScreen = SettingsScreen }
   | modelScreen model == LinkScreen = Just model { modelScreen = ProfilesScreen }
+  | modelScreen model == UnlockScreen = Just model { modelScreen = ProfilesScreen }
+  | modelScreen model == DevicesScreen = Just model { modelScreen = ProfileScreen }
   | modelScreen model == BackupScreen = Just model { modelScreen = ProfilesScreen }
   | otherwise = Just model { modelScreen = Contacts }
 
--- | Unread messages and files to notify about, oldest first. Not for muted
--- contacts.
+-- | Get the unread messages and files to notify about, oldest first. Not for
+-- muted contacts.
 notifications :: UTCTime -> Client -> Map ContactId [Text]
 notifications now client = Map.mapMaybeWithKey lines' (unreadOf now client)
   where
-    lines' cid = nonEmpty . map (preview (named cid)) . filter (isNothing . messageCall)
-    named cid = maybe "" (contactLabel cid) (Map.lookup cid (clientContacts client))
+    lines' cid = nonEmpty . map (preview (maybe False contactHideAfterZero (contact cid)) (named cid))
+      . filter (isNothing . messageCall)
+    named cid = maybe "" (contactLabel cid) (contact cid)
+    contact cid = Map.lookup cid (clientContacts client)
 
-callHistory :: Client -> [(ContactId, Message, CallRecord)]
-callHistory client = sortOn (\(_, m, _) -> Down (messageTime m))
+-- | Get the calls, latest first: those in the chats, and those loaded from the
+-- store that the chats no longer have.
+callHistory :: [(ContactId, Message)] -> Client -> [(ContactId, Message, CallRecord)]
+callHistory loaded client = sortOn (\(_, m, _) -> Down (messageTime m)) $ nubOrdOn (\(_, m, _) -> messageId m)
   [ (cid, m, record)
-  | (cid, c) <- Map.toList (clientContacts client), m <- contactMessages c, Just record <- [messageCall m] ]
+  | (cid, m) <- [(cid, m) | (cid, c) <- Map.toList (clientContacts client), m <- contactMessages c] ++ loaded
+  , Just record <- [messageCall m] ]
 
--- | Unread group messages to notify about, oldest first, with the sender.
--- Muted groups still notify about mentions, unless turned off.
+-- | Collect unread group messages with senders in oldest-first order. Muted
+-- groups still alert on mentions unless mention alerts are disabled.
 groupNotifications :: UTCTime -> Client -> Map GroupId [Text]
 groupNotifications now client = Map.mapMaybe unread (clientGroups client)
   where
@@ -866,8 +964,8 @@ groupNotifications now client = Map.mapMaybe unread (clientGroups client)
       | groupUnread g > 0 && (not (groupMuted now g) || groupMentions g) =
           let said = uttered (clientProfile client) g
               received = \case
-                GroupEntry _ (Said (Just who) kind text _) _ -> [(said who text, False, kind)]
-                GroupEntry _ (PrivateFrom who kind text) _   -> [((memberLabel who, text), True, kind)]
+                GroupEntry _ (Said (Just who) kind text _ _) _ -> [(said who (shownText False text), False, kind)]
+                GroupEntry _ (PrivateFrom who kind text) _   -> [((memberLabel who, shownText False text), True, kind)]
                 _                                          -> []
               theirs = concatMap received (groupEntries g)
               -- Private messages count as mentions.
@@ -879,14 +977,14 @@ groupNotifications now client = Map.mapMaybe unread (clientGroups client)
       | otherwise = name <> ": " <> text
       where name = who <> (if private then " (privately)" else "")
 
--- | Unread missed calls per contact (notified apart from messages). Not for
--- muted contacts.
+-- | Count the unread missed calls per contact (notified separately from
+-- messages). Not for muted contacts.
 missedCalls :: UTCTime -> Client -> Map ContactId Int
 missedCalls now = Map.mapMaybe (positive . length . filter (isJust . messageCall)) . unreadOf now
   where positive n = if n > 0 then Just n else Nothing
 
--- | Theirs, oldest first. Only missed calls count. Nothing for muted
--- contacts.
+-- | Get their unread messages, oldest first. Only missed calls count. Nothing
+-- for muted contacts.
 unreadOf :: UTCTime -> Client -> Map ContactId [Message]
 unreadOf now client = Map.mapMaybe unread (clientContacts client)
   where

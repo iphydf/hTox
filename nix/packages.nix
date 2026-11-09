@@ -39,13 +39,23 @@ in
   msgpack-binary = library "msgpack-binary" ../../hs-msgpack-binary;
   msgpack-arbitrary = library "msgpack-arbitrary" ../../hs-msgpack-arbitrary;
   toxcore = doJailbreak (library "toxcore" ../../hs-toxcore);
+  schema = library "schema" ../../hs-schema;
   toxsync = library "toxsync" ../../hs-toxsync;
   tox = library "tox" ../../hs-tox;
+  toxcore-c = libraryWith { toxcore = pkgs.callPackage ./c-toxcore.nix { }; } "toxcore-c" ../../hs-toxcore-c;
+  tox-c = library "tox-c" ../../hs-tox/c;
   toxav = libraryWith
     {
       libavcodec = pkgs.ffmpeg;
       ffmpeg = pkgs.ffmpeg;
       opus = pkgs.libopus;
     } "toxav" ../../hs-toxav;
+  # On Android, hs-toxav links the NDK MediaCodec library directly.
+  mediandk = null;
   qrcode-core = doJailbreak (markUnbroken super.qrcode-core);
+  # Release 2.1.3 does not yet allow containers 0.8 from GHC 9.14.
+  lens-family = doJailbreak super.lens-family;
+  lens-family-core = doJailbreak super.lens-family-core;
+  # A test of it needs an IPv6 address. Build sandboxes may have none.
+  network = pkgs.haskell.lib.dontCheck super.network;
 }
