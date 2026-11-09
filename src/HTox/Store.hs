@@ -1,6 +1,8 @@
-{-# LANGUAGE LambdaCase        #-}
-{-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE TypeOperators     #-}
+{-# LANGUAGE LambdaCase          #-}
+{-# LANGUAGE OverloadedStrings   #-}
+{-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE StrictData          #-}
+{-# LANGUAGE TypeOperators       #-}
 -- | SQLite database: per account its keys, profile, friends, requests and
 -- chats, plus the device settings. We load the model at the start, and
 -- write back what each event changes.
@@ -9,8 +11,13 @@ module HTox.Store
   , Store
   , open
   , opened
+  , schemaVersion
   , Newer (..)
   , Locked (..)
+  , OnUiThread (..)
+  , guardUiThread
+  , logTo
+  , refuseUiThread
   , profiles
   , activeProfile
   , setActive
@@ -18,61 +25,227 @@ module HTox.Store
   , newLinkedProfile
   , deleteProfile
   , backUp
+  , writing
+  , written
+  , flush
+  , asking
+  , paging
+  , folding
+  , reading
+  , readsWaiting
+  , readQueries
+  , fillSome
   , restore
   , profileStore
   , identity
   , saveIdentity
   , load
   , older
+  , calls
+  , recalled
   , save
+  , saveDraft
   ) where
 
 import           Control.Applicative       ((<|>))
+import           Control.Concurrent        (isCurrentThreadBound)
 import           Control.Concurrent.MVar   (MVar, newMVar, withMVar)
+import           Control.Concurrent.STM    (TQueue, TVar, atomically, check,
+                                            flushTQueue, modifyTVar',
+                                            newTQueueIO, newTVarIO, readTQueue,
+                                            readTVar, readTVarIO, writeTQueue,
+                                            writeTVar)
 import           Control.Exception         (Exception (..), IOException,
-                                            finally, throwIO, try)
-import           Control.Monad             (forM, forM_, unless, void, when)
+                                            evaluate, finally, throwIO, try)
+import           Control.Monad             (filterM, forM, forM_, forever,
+                                            unless, void, when)
 import qualified Crypto.Saltine.Class      as Sodium
 import           Crypto.Saltine.Core.Utils (randomByteString)
 import qualified Data.ByteString           as BS
 import qualified Data.ByteString.Base16    as Base16
 import           Data.Int                  (Int64)
+import           Data.IORef                (IORef, atomicModifyIORef', newIORef,
+                                            readIORef, writeIORef)
+import           Data.List                 (find, nub)
+import           Data.Map.Strict           (Map)
 import qualified Data.Map.Strict           as Map
 import           Data.Maybe                (catMaybes, fromMaybe, isJust,
-                                            mapMaybe)
+                                            listToMaybe, mapMaybe)
+import           Data.Sequence             (Seq)
+import qualified Data.Sequence             as Seq
 import qualified Data.Set                  as Set
 import           Data.Text                 (Text)
 import qualified Data.Text                 as Text
 import qualified Data.Text.Encoding        as Text
-import           Data.Time                 (NominalDiffTime, UTCTime)
+import           Data.Time                 (NominalDiffTime, UTCTime,
+                                            diffUTCTime, getCurrentTime)
 import           Data.Time.Clock.POSIX     (posixSecondsToUTCTime,
                                             utcTimeToPOSIXSeconds)
-import           Data.Word                 (Word16, Word32, Word64)
+import           Data.Word                 (Word32, Word64)
 import           Database.SQLite.Simple    (Only (..), execute, execute_, query,
                                             query_, withTransaction, (:.) (..))
 import qualified Database.SQLite.Simple    as SQLite
+import           GHC.Clock                 (getMonotonicTime)
 import           System.Directory          (doesFileExist, removeFile,
                                             renameFile)
 import           System.IO                 (IOMode (ReadMode), withBinaryFile)
+import           System.Timeout            (timeout)
 import qualified Tox.Application.Tox       as Tox
 import           Tox.Client                (initialClient)
 import           Tox.Client.Changes
+import qualified Tox.Client.Home           as Home
 import qualified Tox.Client.Linked         as Linked
+import qualified Tox.Client.Thread         as Thread
+import           Tox.Client.Thread         (Key)
 import           Tox.Client.Types          (Ids (..), MessageId (..))
 import qualified Tox.Client.Update         as Client
 import qualified Tox.Crypto.Core.KeyPair   as KeyPair
+import qualified Tox.Share.Info            as Info
+import qualified Tox.Sync.Account          as Account
+import qualified Tox.Sync.Event            as Sync
+import qualified Tox.Sync.Frame            as Frame
 import qualified Tox.Sync.Id               as Sync
+import qualified Tox.Sync.Protocol         as Sync
+import qualified Tox.Sync.Session          as Session
+import qualified Tox.Sync.Index            as Index
+import qualified Tox.Sync.Replica          as Replica
 import qualified Tox.Sync.Store            as Sync
 
 import           HTox.Model
+import           HTox.Private              (private)
 
--- | One thread at a time (each online profile saves from its own).
-data Database = Database (MVar ()) SQLite.Connection
+data Database = Database
+  { dbLock       :: MVar ()
+    -- ^ One thread at a time (each online profile saves from its own).
+  , dbQueued     :: TVar (Seq Queued)
+    -- ^ Saved, but not yet written.
+  , dbConnection :: SQLite.Connection
+  , dbReads      :: TQueue Request
+    -- ^ Asked for, not yet read ('reading').
+  , dbQueries    :: IORef Int
+    -- ^ The number of queries of the reads, for the tests.
+  , dbFilled     :: TVar Bool
+    -- ^ No sync event waits for 'fill'.
+  , dbGuard      :: IORef Guard
+  , dbLog        :: IORef (Text -> IO ())
+    -- ^ The log for the time each part of loading a profile takes.
+  }
+
+-- | The handling of reads on the UI thread. Hatter calls the app in bound
+-- threads, and the app's own threads aren't bound.
+data Guard
+  = Unguarded
+  | Logging (Text -> IO ())
+  | Refusing
+
+data OnUiThread = OnUiThread
+  deriving (Show)
+
+instance Exception OnUiThread where
+  displayException OnUiThread = "Database read on the UI thread"
+
+-- | Log reads on the UI thread.
+-- | Log how long each part of loading a profile takes.
+logTo :: Database -> (Text -> IO ()) -> IO ()
+logTo database = writeIORef (dbLog database)
+
+guardUiThread :: Database -> (Text -> IO ()) -> IO ()
+guardUiThread database = writeIORef (dbGuard database) . Logging
+
+-- | Throw 'OnUiThread' for reads on the UI thread, for the tests.
+refuseUiThread :: Database -> IO ()
+refuseUiThread database = writeIORef (dbGuard database) Refusing
+
+guarded :: Database -> IO ()
+guarded database = readIORef (dbGuard database) >>= \case
+  Unguarded -> pure ()
+  Logging say -> isCurrentThreadBound >>= flip when (say (Text.pack (displayException OnUiThread)))
+  Refusing -> isCurrentThreadBound >>= flip when (throwIO OnUiThread)
+
+-- | A read of events for the home or a device, and where to send the answer.
+data Asked = Asked
+  { askedProfile :: Int64
+  , askedPeer    :: ContactId
+  , askedReading :: Session.Reading
+  , askedAnswer  :: [BS.ByteString] -> IO ()
+    -- ^ Send these packets.
+  }
+
+-- | A page of a linked conversation for the update, and where it goes.
+data Paged = Paged
+  { pagedProfile :: Int64
+  , pagedGraph   :: Sync.GraphId
+  , pagedBefore  :: Maybe Key
+  , pagedSize    :: Int
+  , pagedTo      :: Client.Event -> IO ()
+  }
+
+-- | The account graph of a linked profile to fold, and where it goes.
+data Folded = Folded
+  { foldedProfile :: Int64
+  , foldedGraph   :: Sync.GraphId
+  , foldedTo      :: Client.Event -> IO ()
+  }
+
+data Request = ForPeer Asked | ForPage Paged | ForFold Folded
 
 data Store = Store Database ProfileId
 
+-- | A profile's changes from one event.
+data Queued = Queued
+  { queuedProfile :: Int64
+  , queuedChanges :: [Change]
+  , queuedDraft   :: Bool
+    -- ^ Only a draft's, which can wait until typing pauses.
+  }
+
+-- | After what was saved is written, so all of it is there.
 using :: Database -> (SQLite.Connection -> IO a) -> IO a
-using (Database lock db) f = withMVar lock (const (f db))
+using database f = guarded database >> withMVar (dbLock database) (\() -> writeQueued database >> f (dbConnection database))
+
+-- | In one transaction. Kept queued if it fails, to try again.
+writeQueued :: Database -> IO ()
+writeQueued database = do
+  queued <- readTVarIO (dbQueued database)
+  unless (Seq.null queued) $ do
+    let db = dbConnection database
+    withTransaction db $ withPlacing db $ \placing ->
+      forM_ queued $ \q -> mapM_ (apply db placing (queuedProfile q)) (queuedChanges q)
+    atomically $ modifyTVar' (dbQueued database) (Seq.drop (Seq.length queued))
+
+-- | Writes what is saved as it comes, so no event waits for the disk, each
+-- write timed by the second. Drafts alone wait until typing pauses, rather
+-- than a write for each key. Says why a write failed, and tries again once
+-- more is saved.
+writing :: (Text -> IO ()) -> (IO () -> IO ()) -> Database -> IO ()
+writing complain timed database = go 0
+  where
+    go stuck = do
+      atomically $ readTVar (dbQueued database) >>= check . (> stuck) . Seq.length
+      paused
+      try (timed (flush database)) >>= \case
+        Right ()                      -> go 0
+        Left (err :: SQLite.SQLError) -> do
+          complain ("Not saved yet: " <> Text.pack (displayException err))
+          go . Seq.length =<< readTVarIO (dbQueued database)
+    paused = do
+      queued <- readTVarIO (dbQueued database)
+      when (not (Seq.null queued) && all queuedDraft queued) $
+        timeout draftPause (atomically (readTVar (dbQueued database) >>= check . (/= Seq.length queued) . Seq.length))
+          >>= mapM_ (const paused)
+
+-- | How long typing stops before its draft is written, in microseconds.
+draftPause :: Int
+draftPause = 1000000
+
+-- | Once all that was saved is written, but drafts. Tox is told nothing
+-- before what it would do is saved, and nothing it does needs a draft.
+written :: Database -> IO ()
+written database = atomically $ readTVar (dbQueued database) >>= check . all queuedDraft
+
+-- | Writes what was saved now, as the app goes away.
+flush :: Database -> IO ()
+flush database = withMVar (dbLock database) (\() -> writeQueued database)
 
 newtype Newer = Newer Int
   deriving (Show)
@@ -91,13 +264,22 @@ instance Exception Locked where
 -- | Encrypted with the key if there is one. An old plain database gets
 -- encrypted first.
 open :: Maybe BS.ByteString -> FilePath -> IO Database
-open Nothing path = SQLite.open path >>= opened
+open Nothing path = SQLite.open path >>= quickCommits >>= opened
 open (Just key) path = do
   plain <- isPlain path
   when plain $ encrypt key path
   db <- SQLite.open path
   unlock db key
-  opened db
+  quickCommits db >>= opened
+
+-- | Commits append to a log without waiting for the disk, as we save after
+-- every event that changes something. A crash loses nothing, a power cut may
+-- lose the latest, but never the database.
+quickCommits :: SQLite.Connection -> IO SQLite.Connection
+quickCommits db = do
+  void (query_ db "PRAGMA journal_mode = WAL" :: IO [Only Text])
+  execute_ db "PRAGMA synchronous = NORMAL"
+  pure db
 
 isPlain :: FilePath -> IO Bool
 isPlain path = do
@@ -106,7 +288,7 @@ isPlain path = do
     then (== "SQLite format 3\0") <$> withBinaryFile path ReadMode (`BS.hGet` 16)
     else pure False
 
--- | Also reads something, which fails with the wrong key.
+-- | Sets the key, then reads something, which fails if the key is wrong.
 unlock :: SQLite.Connection -> BS.ByteString -> IO ()
 unlock db key = do
   execute_ db (SQLite.Query ("PRAGMA key = \"" <> rawKey key <> "\""))
@@ -116,7 +298,7 @@ unlock db key = do
 rawKey :: BS.ByteString -> Text
 rawKey key = "x'" <> Text.decodeUtf8 (Base16.encode key) <> "'"
 
--- | Into a new file, which then replaces the plain one.
+-- | Encrypts into a new file, which then replaces the plain one.
 encrypt :: BS.ByteString -> FilePath -> IO ()
 encrypt key path = do
   let encrypted = path <> ".encrypting"
@@ -130,6 +312,10 @@ encrypt key path = do
   SQLite.close plain
   renameFile encrypted path
 
+-- | What 'opened' takes every database to.
+schemaVersion :: Int
+schemaVersion = length migrations
+
 opened :: SQLite.Connection -> IO Database
 opened db = do
   [Only version] <- query_ db "PRAGMA user_version"
@@ -137,7 +323,8 @@ opened db = do
   forM_ (zip [1 ..] (drop version migrations)) $ \(done, steps) -> withTransaction db $ do
     mapM_ (execute_ db) steps
     execute_ db (SQLite.Query ("PRAGMA user_version = " <> Text.pack (show (version + done :: Int))))
-  flip Database db <$> newMVar ()
+  Database <$> newMVar () <*> newTVarIO Seq.empty <*> pure db <*> newTQueueIO <*> newIORef 0 <*> newTVarIO False
+    <*> newIORef Unguarded <*> newIORef (const (pure ()))
 
 -- | Each step takes the database to the next version, the first from
 -- nothing.
@@ -219,7 +406,65 @@ migrations =
     , "UPDATE profiles SET id_seed = randomblob(32)"
     , "ALTER TABLE profiles ADD COLUMN ids_used INTEGER NOT NULL DEFAULT 0"
     ]
+  , [ -- Tox message IDs for group history sync, and files shared in groups.
+      "ALTER TABLE group_entries ADD COLUMN tox_id INTEGER"
+    , "ALTER TABLE group_entries ADD COLUMN file_id BLOB"
+    , "ALTER TABLE group_entries ADD COLUMN file_info BLOB"
+    , "ALTER TABLE group_entries ADD COLUMN file_size INTEGER"
+    , "ALTER TABLE group_entries ADD COLUMN file_path TEXT"
+    , "ALTER TABLE group_entries ADD COLUMN file_done INTEGER"
+    , "ALTER TABLE group_entries ADD COLUMN file_state TEXT"
+    ]
+  , [ -- Settings as rows by name, so a new one needs no new column: one
+      -- without a row has its default.
+      "CREATE TABLE account_settings\
+      \ (profile INTEGER NOT NULL REFERENCES profiles (id), name TEXT NOT NULL, value NOT NULL,\
+      \ PRIMARY KEY (profile, name))"
+    , "INSERT INTO account_settings SELECT id, 'auto_accept', auto_accept FROM profiles"
+    , "ALTER TABLE profiles DROP COLUMN auto_accept"
+    , "ALTER TABLE profiles DROP COLUMN formats_off"
+    -- What's left is the active profile.
+    , "ALTER TABLE device_settings RENAME TO device"
+    , "CREATE TABLE device_settings (name TEXT PRIMARY KEY, value NOT NULL)"
+    ]
+    ++ [ "INSERT INTO device_settings SELECT '" <> column <> "', " <> column <> " FROM device WHERE "
+         <> column <> " IS NOT NULL"
+       | column <- deviceColumns ]
+    ++ [ "ALTER TABLE device DROP COLUMN " <> column | column <- deviceColumns ]
+  , [ -- The picture format sent in each group.
+      "ALTER TABLE groups ADD COLUMN pictures TEXT"
+    ]
+  , [ -- The Calls tab, without reading every message.
+      "CREATE INDEX messages_calls ON messages (profile, time) WHERE call_video IS NOT NULL"
+    ]
+  , [ -- Messages keep only their text. Each friend's choice to show what
+      -- follows a zero byte in their messages as its size.
+      "ALTER TABLE messages DROP COLUMN raw"
+    , "ALTER TABLE contacts ADD COLUMN hide_after_zero INTEGER NOT NULL DEFAULT 0"
+    ]
+  , [ -- Columns the index and the reads need, so nothing decodes the events:
+      -- graph, kind, time, display time, and the event that a mark refers
+      -- to. Also the parents of each event. 'fill' fills these in for older
+      -- events.
+      "ALTER TABLE sync_events ADD COLUMN graph BLOB"
+    , "ALTER TABLE sync_events ADD COLUMN kind INTEGER"
+    , "ALTER TABLE sync_events ADD COLUMN time INTEGER"
+    , "ALTER TABLE sync_events ADD COLUMN effective INTEGER"
+    , "ALTER TABLE sync_events ADD COLUMN refers BLOB"
+    , "CREATE TABLE sync_parents\
+      \ (profile INTEGER NOT NULL REFERENCES profiles (id), child BLOB NOT NULL, parent BLOB NOT NULL,\
+      \ PRIMARY KEY (profile, child, parent))"
+    , "CREATE INDEX sync_parents_by_parent ON sync_parents (profile, parent)"
+    , "CREATE INDEX sync_events_by_graph ON sync_events (profile, graph, rank)"
+    , "CREATE INDEX sync_events_by_refers ON sync_events (profile, refers)"
+    , "CREATE INDEX sync_events_by_time ON sync_events (profile, graph, time)"
+    ]
+  , [ -- The name the user gave this device of a linked account.
+      "ALTER TABLE profiles ADD COLUMN device_name TEXT NOT NULL DEFAULT ''"
+    ]
   ]
+  where
+    deviceColumns = ["udp", "ipv6", "lan", "stay_online", "proxy_type", "proxy_host", "proxy_port"]
 
 -- | Oldest first.
 profiles :: Database -> IO [Account]
@@ -235,7 +480,7 @@ accounts db = map account <$> query_ db "SELECT id, nickname, secret_key FROM pr
 -- | Last one chosen, or the first, or a new one.
 activeProfile :: Database -> IO ProfileId
 activeProfile database = do
-  chosen <- using database $ \db -> query_ db "SELECT active_profile FROM device_settings WHERE active_profile IN (SELECT id FROM profiles)"
+  chosen <- using database $ \db -> query_ db "SELECT active_profile FROM device WHERE active_profile IN (SELECT id FROM profiles)"
   case chosen of
     [Only (Just i)] -> pure (ProfileId i)
     _ -> profiles database >>= \case
@@ -243,15 +488,14 @@ activeProfile database = do
       [] -> newProfile database Nothing (clientProfile initialClient) >>= \new -> new <$ setActive database new
 
 setActive :: Database -> ProfileId -> IO ()
-setActive database (ProfileId i) = using database $ \db -> execute db "UPDATE device_settings SET active_profile = ?" (Only i)
+setActive database (ProfileId i) = using database $ \db -> execute db "UPDATE device SET active_profile = ?" (Only i)
 
 -- | With its keys if it came from elsewhere.
 newProfile :: Database -> Maybe Identity -> Profile -> IO ProfileId
 newProfile database known profile = using database $ \db -> do
-  execute db "INSERT INTO profiles (secret_key, nospam, nickname, status, auto_accept, id_seed)\
-             \ VALUES (?, ?, ?, ?, ?, randomblob(32))"
-    ( identitySecretKey <$> known, identityNospam <$> known, profileNickname profile, profileStatus profile
-    , settingAutoAccept (clientAccount initialClient) )
+  execute db "INSERT INTO profiles (secret_key, nospam, nickname, status, id_seed)\
+             \ VALUES (?, ?, ?, ?, randomblob(32))"
+    (identitySecretKey <$> known, identityNospam <$> known, profileNickname profile, profileStatus profile)
   ProfileId <$> SQLite.lastInsertRowId db
 
 -- | Linked to an account on another device (its home), by the home's Tox
@@ -261,9 +505,9 @@ newLinkedProfile :: Database -> Text -> Text -> UTCTime -> IO ProfileId
 newLinkedProfile database home pairing now = using database $ \db -> do
   pair <- KeyPair.newKeyPair
   nospam <- BS.foldl' (\n x -> n * 256 + fromIntegral x) (0 :: Word32) <$> randomByteString 4
-  execute db "INSERT INTO profiles (secret_key, nospam, nickname, status, auto_accept, home, pairing, linked_at, id_seed)\
-             \ VALUES (?, ?, ?, ?, ?, ?, ?, ?, randomblob(32))"
-    ( (Sodium.encode (KeyPair.secretKey pair), nospam, "" :: Text, "" :: Text, settingAutoAccept (clientAccount initialClient))
+  execute db "INSERT INTO profiles (secret_key, nospam, nickname, status, home, pairing, linked_at, id_seed)\
+             \ VALUES (?, ?, ?, ?, ?, ?, ?, randomblob(32))"
+    ( (Sodium.encode (KeyPair.secretKey pair), nospam, "hTox" :: Text, "" :: Text)
     :. (home, pairing, toMillis now) )
   ProfileId <$> SQLite.lastInsertRowId db
 
@@ -274,7 +518,7 @@ deleteProfile database (ProfileId i) = using database $ \db -> withTransaction d
   forM_ paths $ \(Only path) -> void (try (removeFile path) :: IO (Either IOException ()))
   forM_ ("staged" : owned) $ \table ->
     execute db (SQLite.Query ("DELETE FROM " <> table <> " WHERE profile = ?")) (Only i)
-  execute db "UPDATE device_settings SET active_profile = NULL WHERE active_profile = ?" (Only i)
+  execute db "UPDATE device SET active_profile = NULL WHERE active_profile = ?" (Only i)
   execute db "DELETE FROM profiles WHERE id = ?" (Only i)
 
 -- | Tables with rows of each profile, besides staged files (a backup has no
@@ -282,16 +526,17 @@ deleteProfile database (ProfileId i) = using database $ \db -> withTransaction d
 owned :: [Text]
 owned =
   [ "contacts", "messages", "requests", "declined", "drafts", "avatars", "groups", "group_entries", "relay_bots"
-  , "invites", "sync_events" ]
+  , "invites", "sync_events", "sync_parents", "account_settings" ]
 
 -- | Copies the profiles into a new plain database, to restore here or on
 -- another phone. Device settings stay here.
 backUp :: Database -> [ProfileId] -> FilePath -> IO ()
 backUp database pids path = do
-  void (try (removeFile path) :: IO (Either IOException ()))
+  private path
   SQLite.withConnection path $ \backup -> do
     void (opened backup)
     execute_ backup "DELETE FROM device_settings"
+    execute_ backup "UPDATE device SET active_profile = NULL"
   attached database path $ \db -> forM_ pids $ \(ProfileId i) -> do
     execute db "INSERT INTO backup.profiles SELECT * FROM main.profiles WHERE id = ?" (Only i)
     forM_ owned $ \table ->
@@ -304,7 +549,7 @@ restore :: Database -> FilePath -> IO [ProfileId]
 restore database path = do
   -- Brings an older backup up to date, and refuses a newer one.
   SQLite.withConnection path (void . opened)
-  attached database path $ \db -> do
+  restored <- attached database path $ \db -> do
     here <- query_ db "SELECT secret_key FROM main.profiles WHERE secret_key IS NOT NULL" :: IO [Only BS.ByteString]
     theirs <- query_ db "SELECT id, secret_key FROM backup.profiles ORDER BY id" :: IO [(Int64, Maybe BS.ByteString)]
     -- Both have the same tables now, but each row gets a new profile ID.
@@ -327,6 +572,8 @@ restore database path = do
           unless kept $ execute db "UPDATE messages SET file_state = 'cancelled' WHERE profile = ? AND contact = ? AND place = ?"
             (new, contact :: Text, place :: Int)
         pure (Just (ProfileId new))
+  -- Events from an older backup need 'fill' too.
+  restored <$ atomically (writeTVar (dbFilled database) False)
 
 -- | In one transaction, with the plain database at the path attached as
 -- "backup".
@@ -350,18 +597,34 @@ saveIdentity :: Store -> Identity -> IO ()
 saveIdentity (Store database (ProfileId i)) (Identity key nospam) = using database $ \db ->
   execute db "UPDATE profiles SET secret_key = ?, nospam = ? WHERE id = ?" (key, nospam, i)
 
--- | Or the initial model if nothing was saved.
+-- | History a member sent, without what we have already and with the names
+-- the group's chat had for its senders, as the chat in memory may not reach
+-- back as far.
+recalled :: Store -> Client.Event -> IO Client.Event
+recalled (Store database (ProfileId i)) = \case
+  Client.GroupRecalled gid@(GroupId c) now n names entries -> using database $ \db -> do
+    fresh <- filterM (\(_, who, mid, _) -> null <$> (SQLite.query db
+      "SELECT 1 FROM group_entries WHERE profile = ? AND chat_id = ? AND member_key IS ? AND tox_id = ? LIMIT 1"
+      (i, c, who, fromIntegral mid :: Int64) :: IO [Only Int])) entries
+    stored <- forM (Set.toList (Set.fromList [key | (_, Just key, _, _) <- fresh])) $ \key -> fmap ((,) key . fromOnly) . listToMaybe <$> SQLite.query db
+      "SELECT member_name FROM group_entries WHERE profile = ? AND chat_id = ? AND member_key = ? AND member_name != ''\
+      \ ORDER BY place DESC LIMIT 1" (i, c, key)
+    pure (Client.GroupRecalled gid now n (names <> Map.fromList (catMaybes stored)) fresh)
+  event -> pure event
+
+-- | The saved model, or the initial one if nothing was saved.
 load :: Store -> IO Model
-load (Store database pid@(ProfileId i)) = using database $ \db -> do
+load (Store database pid@(ProfileId i)) = fill database >> using database (\db -> do
   let ofProfile q = SQLite.query db q (Only i)
-  rows <- ofProfile "SELECT nickname, status, away, avatar, auto_accept, formats_off FROM profiles WHERE id = ?"
-    :: IO [(Text, Text, Int, Maybe BS.ByteString, Word64, Text)]
+  rows <- ofProfile "SELECT nickname, status, away, avatar FROM profiles WHERE id = ?"
+    :: IO [(Text, Text, Int, Maybe BS.ByteString)]
+  accountValues <- Map.fromList <$> ofProfile "SELECT name, value FROM account_settings WHERE profile = ?"
   ids <- ofProfile "SELECT id_seed, ids_used FROM profiles WHERE id = ?" :: IO [(Maybe BS.ByteString, Word64)]
   avatars <- ofProfile "SELECT hash, png FROM avatars WHERE profile = ?" :: IO [(BS.ByteString, BS.ByteString)]
   contacts <- ofProfile
     "SELECT key, name, unread, request_address, request_message, status_message, wanted, muted, muted_until,\
-    \ avatar, send_pictures FROM contacts WHERE profile = ?"
-    :: IO [(Text, Maybe Text, Int, Maybe Text, Maybe Text) :. (Text, Bool, Bool, Maybe Integer, Maybe BS.ByteString) :. Only (Maybe Text)]
+    \ avatar, send_pictures, hide_after_zero FROM contacts WHERE profile = ?"
+    :: IO [(Text, Maybe Text, Int, Maybe Text, Maybe Text) :. (Text, Bool, Bool, Maybe Integer, Maybe BS.ByteString) :. (Maybe Text, Bool)]
   messages <- SQLite.query db (messageWindow <> "SELECT " <> messageColumns <> " FROM messages JOIN starts ON contact = chat\
     \ WHERE profile = ? AND place >= start ORDER BY contact, place") (chatPage, i, i)
   earlierMessages <- SQLite.query db (messageWindow <> "SELECT chat FROM starts WHERE lowest < start") (chatPage, i)
@@ -369,9 +632,9 @@ load (Store database pid@(ProfileId i)) = using database $ \db -> do
   declined <- ofProfile "SELECT key, message FROM declined WHERE profile = ?" :: IO [(Text, Text)]
   drafts <- ofProfile "SELECT key, message FROM drafts WHERE profile = ?" :: IO [(Text, Text)]
   groups <- ofProfile
-    "SELECT chat_id, name, phase, unread, saved, muted, muted_until, draft, mentions, topic, kind\
+    "SELECT chat_id, name, phase, unread, saved, muted, muted_until, draft, mentions, topic, kind, pictures\
     \ FROM groups WHERE profile = ?"
-    :: IO [(Text, Text, Text, Int, Maybe BS.ByteString) :. (Bool, Maybe Integer, Maybe Text, Bool, Text) :. Only Text]
+    :: IO [(Text, Text, Text, Int, Maybe BS.ByteString) :. (Bool, Maybe Integer, Maybe Text, Bool, Text) :. (Text, Maybe Text)]
   entries <- SQLite.query db (entryWindow <> "SELECT " <> entryColumns <> " FROM group_entries JOIN starts ON chat_id = chat\
     \ WHERE profile = ? AND place >= start ORDER BY chat_id, place") (chatPage, i, i)
   earlierEntries <- SQLite.query db (entryWindow <> "SELECT chat FROM starts WHERE lowest < start") (chatPage, i)
@@ -382,11 +645,18 @@ load (Store database pid@(ProfileId i)) = using database $ \db -> do
     "SELECT contact, path, name, size, file_id, latitude, longitude FROM staged WHERE profile = ? ORDER BY contact, place"
     :: IO [(Text, Maybe FilePath, Maybe Text, Maybe Word64, Maybe BS.ByteString, Maybe Double, Maybe Double)]
   others <- accounts db
-  linking <- ofProfile "SELECT home, pairing, linked_at, secret_key FROM profiles WHERE id = ?"
-    :: IO [(Maybe Text, Maybe Text, Maybe Integer, Maybe BS.ByteString)]
-  events <- ofProfile "SELECT bytes FROM sync_events WHERE profile = ? ORDER BY rank" :: IO [Only BS.ByteString]
-  devices <- query_ db "SELECT udp, ipv6, lan, stay_online, proxy_type, proxy_host, proxy_port FROM device_settings"
-    :: IO [(Bool, Bool, Bool, Bool, Maybe Text, Maybe Text, Maybe Word16)]
+  linking <- ofProfile "SELECT home, pairing, linked_at, secret_key, device_name FROM profiles WHERE id = ?"
+    :: IO [(Maybe Text, Maybe Text, Maybe Integer, Maybe BS.ByteString, Text)]
+  let publicOf sk = Sync.PublicKey (Sodium.encode (KeyPair.publicKey (KeyPair.fromSecretKey sk)))
+  linked <- case linking of
+    [(Just home, pairing, Just since, Just secret, device)] | Just sk <- Sodium.decode secret ->
+      Just . (\l -> l { Linked.linkedDevice = device }) <$> (readIORef (dbLog database) >>= \say -> loadLinked say db i home pairing (fromMillis since) (publicOf sk))
+    _ -> pure Nothing
+  -- A home still holds all its events in memory.
+  events <- if isJust linked then pure []
+    else ofProfile "SELECT bytes FROM sync_events WHERE profile = ? ORDER BY rank" :: IO [Only BS.ByteString]
+  held <- evaluate (foldl' (\store (Only bytes) -> either (const store) snd (Sync.insert bytes store)) Sync.emptyStore events)
+  deviceValues <- Map.fromList <$> query_ db "SELECT name, value FROM device_settings"
   let chats = Map.fromListWith (flip (++)) [(cid, [m]) | (cid, m) <- map messageOf messages]
       earlier = Set.fromList . map fromOnly
       kept =
@@ -394,20 +664,20 @@ load (Store database pid@(ProfileId i)) = using database $ \db -> do
           , ( cid
             , Contact name False (Map.findWithDefault [] cid chats) unread ((,) <$> address <*> request)
                 status Tox.Online (if mute then Just (maybe MutedAlways (MutedUntil . fromMillis) until') else Nothing) avatar
-                pictures (Set.member key (earlier earlierMessages)) ) )
-        | (key, name, unread, address, request) :. (status, wanted, mute, until', avatar) :. Only pictures <- contacts
+                pictures hide (Set.member key (earlier earlierMessages)) ) )
+        | (key, name, unread, address, request) :. (status, wanted, mute, until', avatar) :. (pictures, hide) <- contacts
         , let cid = ContactId key ]
       said = Map.fromListWith (flip (++)) [(gid, [e]) | Just (gid, e) <- map entryOf entries]
       profile = case rows of
-        (nickname, status, away, _, _, _) : _ -> (clientProfile initialClient)
+        (nickname, status, away, _) : _ -> (clientProfile initialClient)
           { profileNickname = nickname, profileStatus = status, profileAway = awayOf away }
         [] -> clientProfile initialClient
       client = initialClient
         { clientProfile = profile
         , clientProfileId = pid
         , clientAvatar = case rows of
-            (_, _, _, avatar, _, _) : _ -> avatar
-            []                          -> Nothing
+            (_, _, _, avatar) : _ -> avatar
+            []                    -> Nothing
         , clientAvatars = Map.fromList avatars
         , clientIds = case ids of
             (seed, used) : _ -> Ids (fromMaybe BS.empty seed) used
@@ -427,27 +697,22 @@ load (Store database pid@(ProfileId i)) = using database $ \db -> do
               , (newGroup name (kindOf kind) (phaseOf phase))
                   { groupEntries = Map.findWithDefault [] gid said, groupUnread = unread, groupSaved = saved
                   , groupMute = if mute then Just (maybe MutedAlways (MutedUntil . fromMillis) until') else Nothing
-                  , groupMentions = mentioned, groupTopic = topic, groupRelayBot = lookup chat bots
+                  , groupMentions = mentioned, groupPictures = pictures, groupTopic = topic, groupRelayBot = lookup chat bots
                   , groupEarlier = Set.member chat (earlier earlierEntries) } )
-            | (chat, name, phase, unread, saved) :. (mute, until', _, mentioned, topic) :. Only kind <- groups
+            | (chat, name, phase, unread, saved) :. (mute, until', _, mentioned, topic) :. (kind, pictures) <- groups
             , let gid = GroupId chat ]
         , clientGroupDrafts = Map.fromList [(GroupId chat, d) | (chat, _, _, _, _) :. (_, _, Just d, _, _) :. _ <- groups]
         , clientInvites = Map.fromList
             [ ( (ContactId friend, GroupId chat)
               , Invite (kindOf kind) name bytes (if answered then Just (fromMaybe "" password) else Nothing) )
             | (friend, chat, name, bytes, answered, password, kind) <- invites ]
-        , clientAccount = case rows of
-            (_, _, _, _, size, off) : _ -> AccountSettings size (Set.fromList (Text.words off))
-            []                     -> clientAccount initialClient
-        , clientDevice = case devices of
-            (udp, ipv6, lan, stay, kind, host, port) : _ ->
-              DeviceSettings udp ipv6 lan stay (Tox.Proxy <$> (proxyKind =<< kind) <*> (Text.unpack <$> host) <*> port)
-            [] -> clientDevice initialClient
-        , clientLinked = case linking of
-            [(Just home, pairing, Just since, Just secret)] | Just sk <- Sodium.decode secret ->
-              let device = Sync.PublicKey (Sodium.encode (KeyPair.publicKey (KeyPair.fromSecretKey sk)))
-                  held = foldl (\store bytes -> either (const store) snd (Sync.insert bytes store)) Sync.emptyStore [b | Only b <- events]
-              in Just (Linked.newLinked home pairing (fromMillis since) device held)
+        , clientAccount = accountSettings accountValues
+        , clientDevice = deviceSettings deviceValues
+        , clientLinked = linked
+        -- Our own account with events has devices.
+        , clientHome = case linking of
+            [(Nothing, _, _, Just secret, _)] | not (null events), Just sk <- Sodium.decode secret ->
+              Just (Home.newHome (publicOf sk) held)
             _ -> Nothing
         }
   pure initial
@@ -456,9 +721,87 @@ load (Store database pid@(ProfileId i)) = using database $ \db -> do
     , modelNickname = profileNickname profile
     , modelStatus = profileStatus profile
     , modelRequest = requestMessage profile
-    }
+    })
+
+-- | Load a linked profile from storage. The index of the events needs no
+-- decoding. The account is folded from its graph, and each window has the
+-- newest events and all that may count as unread.
+loadLinked :: (Text -> IO ()) -> SQLite.Connection -> Int64 -> Text -> Maybe Text -> UTCTime -> Sync.PublicKey -> IO Linked.Linked
+loadLinked say db i home pairing since device = do
+  let timed what act = do
+        t0 <- getMonotonicTime
+        a <- act
+        t1 <- getMonotonicTime
+        a <$ say (what a <> " in " <> Text.pack (show (round ((t1 - t0) * 1000) :: Int)) <> " ms")
+      counted n = Text.pack (show n)
+  -- By rank: parents before children, so the heads stay few as they come.
+  rows <- timed (\r -> "Read " <> counted (length r) <> " sync event rows")
+    (SQLite.query db "SELECT id, graph, rank, length(bytes) FROM sync_events WHERE profile = ? ORDER BY rank" (Only i)
+       >>= \r -> length r `seq` pure (r :: [(BS.ByteString, BS.ByteString, Word64, Int)]))
+  parentRows <- timed (\r -> "Read " <> counted (length r) <> " sync parents")
+    (SQLite.query db "SELECT child, parent FROM sync_parents WHERE profile = ?" (Only i)
+       >>= \r -> length r `seq` pure (r :: [(BS.ByteString, BS.ByteString)]))
+  index <- timed (\x -> "Indexed " <> counted (Index.indexedCount x) <> " sync events") $ evaluate $
+    let parents = Map.fromListWith (++) [(child, [Sync.EventId parent]) | (child, parent) <- parentRows]
+    in Index.restored [(Sync.EventId k, Sync.GraphId g, rank, Map.findWithDefault [] k parents, size) | (k, g, rank, size) <- rows]
+  let replica = Replica.restoredReplica device (Linked.homeKeyOf home) index
+  state <- timed (const "Folded the account") (foldedIn db i (Replica.replicaAccount replica) >>= evaluate)
+  -- Only conversations have events that may count as unread.
+  let readRank g
+        | g == Replica.replicaAccount replica = maxBound
+        | otherwise = maybe (-1) (fromIntegral . fst) (Map.lookup g (Account.accountRead state))
+  threads <- timed (\ts -> "Read " <> counted (length ts) <> " windows of " <> counted (sum [Map.size (Thread.threadOrder t) | (_, t) <- ts]) <> " events")
+    (forM (Index.graphs index) $ \g -> (,) g <$> (windowIn db i g since (readRank g) >>= evaluate))
+  pure (Linked.loadedLinked home pairing since replica state (Map.fromList threads))
+
+-- | The thread of a graph with its newest page, and back to the oldest event
+-- that may count as unread: after the read rank, and since the link.
+windowIn :: SQLite.Connection -> Int64 -> Sync.GraphId -> UTCTime -> Int64 -> IO Thread.Thread
+windowIn db i g since readRank = do
+  -- By rank, as in 'paged'.
+  newest <- SQLite.queryNamed db
+    "SELECT rank, effective, id, bytes FROM sync_events INDEXED BY sync_events_by_graph\
+    \ WHERE profile = :profile AND graph = :graph\
+    \ ORDER BY rank DESC, effective DESC, id DESC LIMIT :limit"
+    [":profile" SQLite.:= i, ":graph" SQLite.:= graph, ":limit" SQLite.:= chatPage]
+  -- In a chat someone reads, the first event after the read rank is since
+  -- the link, and the index by rank finds it at once. Only a chat left unread
+  -- from before the link needs the search by time, which reads all its
+  -- events since the link.
+  firstUnread <- SQLite.queryNamed db
+    "SELECT rank, effective, id, time FROM sync_events INDEXED BY sync_events_by_graph\
+    \ WHERE profile = :profile AND graph = :graph AND rank > :read ORDER BY rank, effective, id LIMIT 1"
+    [":profile" SQLite.:= i, ":graph" SQLite.:= graph, ":read" SQLite.:= readRank]
+  unreadFrom <- case firstUnread :: [(Int64, Int64, BS.ByteString, Int64)] of
+    [] -> pure []
+    (r, t, k, time) : _ | toInteger time >= toMillis since -> pure [(r, t, k)]
+    _ -> SQLite.queryNamed db
+      "SELECT rank, effective, id FROM sync_events WHERE profile = :profile AND graph = :graph\
+      \ AND rank > :read AND time >= :since ORDER BY rank, effective, id LIMIT 1"
+      [":profile" SQLite.:= i, ":graph" SQLite.:= graph, ":read" SQLite.:= readRank, ":since" SQLite.:= toMillis since]
+  let keyOf' (r, t, k, _) = (r, t, k)
+      oldestNewest = listToMaybe (reverse (map keyOf' newest))
+  backlog <- case (unreadFrom, oldestNewest) of
+    (from : _, Just (orank, oeffective, oid)) | from < (orank, oeffective, oid) -> let (r, t, k) = from in SQLite.queryNamed db
+      "SELECT rank, effective, id, bytes FROM sync_events WHERE profile = :profile AND graph = :graph\
+      \ AND (rank, effective, id) >= (:rank, :effective, :id) AND (rank, effective, id) < (:orank, :oeffective, :oid)"
+      [ ":profile" SQLite.:= i, ":graph" SQLite.:= graph, ":rank" SQLite.:= r, ":effective" SQLite.:= t, ":id" SQLite.:= k
+      , ":orank" SQLite.:= orank, ":oeffective" SQLite.:= oeffective, ":oid" SQLite.:= oid ]
+    _ -> pure []
+  let window = newest ++ backlog :: [(Int64, Int64, BS.ByteString, BS.ByteString)]
+  beyond <- case map keyOf' window of
+    [] -> pure []
+    keys -> let (r, t, k) = minimum keys in SQLite.queryNamed db
+      "SELECT 1 FROM sync_events WHERE profile = :profile AND graph = :graph\
+      \ AND (rank, effective, id) < (:rank, :effective, :id) LIMIT 1"
+      [":profile" SQLite.:= i, ":graph" SQLite.:= graph, ":rank" SQLite.:= r, ":effective" SQLite.:= t, ":id" SQLite.:= k]
+      :: IO [Only Int]
+  let page = [ ((fromIntegral r, t, Sync.EventId k), (Sync.EventId k, e)) | (r, t, k, bytes) <- window, Right e <- [Sync.decodeEvent bytes] ]
+  pure (Thread.reread page (null beyond) (Thread.threadFrom g []))
+  where Sync.GraphId graph = g
 
 -- | The page before a message in its chat.
+
 older :: Store -> Client.Chat -> MessageId -> IO Client.Event
 older (Store database (ProfileId i)) chat (MessageId before) = using database $ \db -> case chat of
   Client.FriendChat cid@(ContactId key) ->
@@ -469,6 +812,12 @@ older (Store database (ProfileId i)) chat (MessageId before) = using database $ 
     Client.EarlierEntries gid . reverse . mapMaybe (fmap snd . entryOf) <$> SQLite.query db
       ("SELECT " <> entryColumns <> " FROM group_entries WHERE profile = ? AND chat_id = ? AND place <\
        \ (SELECT place FROM group_entries WHERE profile = ? AND id = ?) ORDER BY place DESC LIMIT ?") (i, c, i, before, chatPage)
+
+-- | The latest calls with any friend, up to this many, latest first.
+calls :: Store -> Int -> IO [(ContactId, Message)]
+calls (Store database (ProfileId i)) n = using database $ \db -> map messageOf <$> SQLite.query db
+  ("SELECT " <> messageColumns <> " FROM messages WHERE profile = ? AND call_video IS NOT NULL\
+   \ ORDER BY time DESC LIMIT ?") (i, n)
 
 -- | Where each chat starts in memory: at its oldest message still in use
 -- ('inUse'), or its newest page if that goes back further. Also its
@@ -489,34 +838,38 @@ entryWindow =
 
 type MessageRow =
   (Text, Bool, Text, Integer, Text) :. (Maybe Word64, Maybe FilePath, Maybe Word64, Maybe Text)
-  :. (Maybe Bool, Maybe Integer, Maybe Bool, Int, Maybe BS.ByteString) :. (Int, Maybe BS.ByteString, Maybe Integer, BS.ByteString)
+  :. (Maybe Bool, Maybe Integer, Maybe Bool, Int, Maybe BS.ByteString) :. (Int, Maybe Integer, BS.ByteString)
 
 messageColumns :: SQLite.Query
 messageColumns =
   "contact, mine, text, time, delivery, file_size, file_path, file_done, file_state,\
-  \ call_video, call_duration, call_missed, parts, file_id, kind, raw, delivered_time, id"
+  \ call_video, call_duration, call_missed, parts, file_id, kind, delivered_time, id"
 
 -- | Transfers a restart cut off are interrupted.
 messageOf :: MessageRow -> (ContactId, Message)
 messageOf ((key, mine, text, time, delivery) :. (size, path, done, state) :. (video, talked, missed, confirmed, fileId)
-          :. (kind, raw, delivered, mid)) =
+          :. (kind, delivered, mid)) =
   ( ContactId key
   , interrupted (Message mine text (fromMillis time) (delivery' delivery) file call confirmed
-                   (fromMillis <$> delivered) (if kind == 1 then Tox.MessageAction else Tox.MessageNormal) raw (MessageId mid)) )
+                   (fromMillis <$> delivered) (if kind == 1 then Tox.MessageAction else Tox.MessageNormal) (MessageId mid)) )
   where
     file = Attachment <$> size <*> path <*> done <*> (fileState' <$> state) <*> Just fileId
     call = CallRecord <$> video <*> Just (fromMillis' <$> talked) <*> missed
 
 type EntryRow = (Text, Integer, Text, Maybe Text, Maybe Text) :. (Int, Maybe Text, Maybe Text, Maybe Text, Maybe Text) :. Only BS.ByteString
+  :. (Maybe Int64, Maybe BS.ByteString, Maybe BS.ByteString, Maybe Word64) :. (Maybe FilePath, Maybe Word64, Maybe Text)
 
 entryColumns :: SQLite.Query
-entryColumns = "chat_id, time, what, member_key, member_name, kind, text, delivery, other_key, other_name, id"
+entryColumns = "chat_id, time, what, member_key, member_name, kind, text, delivery, other_key, other_name, id,\
+  \ tox_id, file_id, file_info, file_size, file_path, file_done, file_state"
 
 -- | Nothing for what this version doesn't know.
 entryOf :: EntryRow -> Maybe (GroupId, GroupEntry)
-entryOf ((chat, time, what, key, name) :. (kind, text, delivery, otherKey, otherName) :. Only eid) =
+entryOf ((chat, time, what, key, name) :. (kind, text, delivery, otherKey, otherName) :. Only eid
+         :. (messageNumber, fileId, fileInfo, size) :. (path, done, state)) =
   (\happening -> (GroupId chat, GroupEntry (fromMillis time) happening (MessageId eid))) <$> case what of
-    "said"         -> Just (Said member kind' (fromMaybe "" text) (maybe Delivered delivery' delivery))
+    "said"         -> Just (Said member kind' (fromMaybe "" text) (maybe Delivered delivery' delivery) toxId')
+    "shared file"  -> (\fid -> SharedFile member (GroupFile fid (Info.decode =<< fileInfo) file 0 Nothing) toxId') <$> fileId
     "private from" -> (\m -> PrivateFrom m kind' (fromMaybe "" text)) <$> member
     "private to"   -> (\m -> PrivateTo m kind' (fromMaybe "" text) (maybe Delivered delivery' delivery)) <$> member
     "moderated"    -> Moderated member other <$> (moderationOf =<< text)
@@ -529,37 +882,49 @@ entryOf ((chat, time, what, key, name) :. (kind, text, delivery, otherKey, other
     member = Member <$> key <*> name
     other = Member <$> otherKey <*> otherName
     kind' = if kind == 1 then Tox.MessageAction else Tox.MessageNormal
+    toxId' = fromIntegral <$> messageNumber
+    -- A download a restart cut off is interrupted.
+    file = (\s p d st -> Attachment s p d (cutOff (fileState' st)) fileId) <$> size <*> path <*> done <*> state
+    cutOff st = if st == Moving then Interrupted else st
 
+-- | Queued, for 'writing' to write, or whatever uses the database next.
 save :: Store -> Client -> Client -> IO ()
-save (Store database (ProfileId i)) old new = using database $ \db -> withTransaction db $
-  mapM_ (apply db i) (changes old new)
+save = queue False
 
-apply :: SQLite.Connection -> Int64 -> Change -> IO ()
-apply db i = \case
+-- | Like 'save', for a change to a draft, which 'writing' writes once typing
+-- pauses.
+saveDraft :: Store -> Client -> Client -> IO ()
+saveDraft = queue True
+
+queue :: Bool -> Store -> Client -> Client -> IO ()
+queue draft (Store database (ProfileId i)) old new =
+  unless (null todo) . atomically $ modifyTVar' (dbQueued database) (Seq.|> Queued i todo draft)
+  where todo = changes old new
+
+apply :: SQLite.Connection -> Placing -> Int64 -> Change -> IO ()
+apply db placing i = \case
   ProfileChanged profile avatar ->
     execute db "UPDATE profiles SET nickname = ?, status = ?, away = ?, avatar = ? WHERE id = ?"
       (profileNickname profile, profileStatus profile, fromEnum (profileAway profile), avatar, i)
   IdsUsed used -> execute db "UPDATE profiles SET ids_used = ? WHERE id = ?" (used, i)
-  AccountChanged account ->
-    execute db "UPDATE profiles SET auto_accept = ?, formats_off = ? WHERE id = ?"
-      (settingAutoAccept account, Text.unwords (Set.toList (settingFormatsOff account)), i)
-  DeviceChanged (DeviceSettings udp ipv6 lan stay proxy) ->
-    execute db "UPDATE device_settings SET udp = ?, ipv6 = ?, lan = ?, stay_online = ?,\
-               \ proxy_type = ?, proxy_host = ?, proxy_port = ?"
-      ( (udp, ipv6, lan, stay)
-      :. ( proxyKindName . Tox.proxyType <$> proxy, Tox.proxyHost <$> proxy, Tox.proxyPort <$> proxy ) )
+  AccountChanged account -> forM_ (accountRows account) $ \(name, value) ->
+    execute db "INSERT OR REPLACE INTO account_settings (profile, name, value) VALUES (?, ?, ?)" (i, name, value)
+  DeviceChanged device -> forM_ (deviceRows device) $ \case
+    (name, Just value) -> execute db "INSERT OR REPLACE INTO device_settings (name, value) VALUES (?, ?)" (name, value)
+    (name, Nothing)    -> execute db "DELETE FROM device_settings WHERE name = ?" (Only name)
   AvatarAdded hash png -> execute db "INSERT OR REPLACE INTO avatars (profile, hash, png) VALUES (?, ?, ?)" (i, hash, png)
   AvatarDropped hash -> execute db "DELETE FROM avatars WHERE profile = ? AND hash = ?" (i, hash)
   ContactChanged (ContactId key) wanted contact ->
     execute db
       "INSERT OR REPLACE INTO contacts (profile, key, name, unread, request_address, request_message,\
-      \ status_message, wanted, muted, muted_until, avatar, send_pictures) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      \ status_message, wanted, muted, muted_until, avatar, send_pictures, hide_after_zero)\
+      \ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
       ( Only i
       :. ( key, contactName contact, contactUnread contact
         , fst <$> contactRequest contact, snd <$> contactRequest contact )
       :. ( contactStatusMessage contact, wanted, isJust (contactMute contact), mutedUntil (contactMute contact)
          , contactAvatar contact )
-      :. Only (contactPictures contact) )
+      :. (contactPictures contact, contactHideAfterZero contact) )
   -- Deleted with their chats, so delete those and their files too.
   ContactDeleted (ContactId key) -> do
     paths <- SQLite.query db "SELECT file_path FROM messages WHERE profile = ? AND contact = ? AND file_path IS NOT NULL" (i, key)
@@ -571,14 +936,14 @@ apply db i = \case
     execute db
       "INSERT INTO messages (profile, contact, place, mine, text, time, delivery,\
       \ file_size, file_path, file_done, file_state, call_video, call_duration, call_missed, parts, file_id,\
-      \ kind, raw, delivered_time, id) VALUES (?, ?, (SELECT COALESCE(MAX(place) + 1, 0) FROM messages\
-      \ WHERE profile = ? AND contact = ?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\
+      \ kind, delivered_time, id) VALUES (?, ?, (SELECT COALESCE(MAX(place) + 1, 0) FROM messages\
+      \ WHERE profile = ? AND contact = ?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\
       \ ON CONFLICT (profile, id) DO UPDATE SET mine = excluded.mine,\
       \ text = excluded.text, time = excluded.time, delivery = excluded.delivery,\
       \ file_size = excluded.file_size, file_path = excluded.file_path, file_done = excluded.file_done,\
       \ file_state = excluded.file_state, call_video = excluded.call_video,\
       \ call_duration = excluded.call_duration, call_missed = excluded.call_missed, parts = excluded.parts,\
-      \ file_id = excluded.file_id, kind = excluded.kind, raw = excluded.raw,\
+      \ file_id = excluded.file_id, kind = excluded.kind,\
       \ delivered_time = excluded.delivered_time"
       ( (i, key, i, key)
       :. ( messageMine m, messageText m, toMillis (messageTime m), deliveryName (messageDelivery m) )
@@ -586,15 +951,15 @@ apply db i = \case
          , attachmentDone <$> messageFile m, fileStateName . attachmentState <$> messageFile m )
       :. ( recordVideo <$> messageCall m, fmap toMillis' . recordDuration =<< messageCall m
          , recordMissed <$> messageCall m, messageParts m, attachmentId =<< messageFile m )
-      :. ( if messageKind m == Tox.MessageAction then 1 else 0 :: Int, messageRaw m
+      :. ( if messageKind m == Tox.MessageAction then 1 else 0 :: Int
          , toMillis <$> messageDelivered m, idBytes (messageId m) ) )
   GroupChanged (GroupId chat) g draft -> do
     execute db
       "INSERT OR REPLACE INTO groups (profile, chat_id, name, phase, unread, saved, muted, muted_until, draft,\
-      \ mentions, topic, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      \ mentions, topic, kind, pictures) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
       ( (i, chat, groupName g, phaseName (groupPhase g), groupUnread g)
       :. (groupSaved g, isJust (groupMute g), mutedUntil (groupMute g), draft, groupMentions g, groupTopic g)
-      :. Only (kindName (groupKind g)) )
+      :. (kindName (groupKind g), groupPictures g) )
     case groupRelayBot g of
       Just bot -> execute db "INSERT OR REPLACE INTO relay_bots (profile, chat_id, bot) VALUES (?, ?, ?)" (i, chat, bot)
       Nothing  -> execute db "DELETE FROM relay_bots WHERE profile = ? AND chat_id = ?" (i, chat)
@@ -604,7 +969,8 @@ apply db i = \case
     execute db "DELETE FROM groups WHERE profile = ? AND chat_id = ?" (i, chat)
   EntryChanged (GroupId chat) (GroupEntry time happening eid) -> do
     let (what, member, kind, text, delivery, other) = case happening of
-          Said who k t d       -> ("said" :: Text, who, k, Just t, Just (deliveryName d), Nothing)
+          Said who k t d _     -> ("said" :: Text, who, k, Just t, Just (deliveryName d), Nothing)
+          SharedFile who _ _   -> ("shared file", who, Tox.MessageNormal, Nothing, Nothing, Nothing)
           PrivateFrom who k t  -> ("private from", Just who, k, Just t, Nothing, Nothing)
           PrivateTo who k t d  -> ("private to", Just who, k, Just t, Just (deliveryName d), Nothing)
           Moderated by whom m  -> ("moderated", by, Tox.MessageNormal, Just (moderationName m), Nothing, whom)
@@ -612,18 +978,28 @@ apply db i = \case
           Departed who         -> ("departed", Just who, Tox.MessageNormal, Nothing, Nothing, Nothing)
           TopicSet who t       -> ("topic", who, Tox.MessageNormal, Just t, Nothing, Nothing)
           Noted t              -> ("noted", Nothing, Tox.MessageNormal, Just t, Nothing, Nothing)
+        (messageNumber, shared) = case happening of
+          Said _ _ _ _ mid      -> (mid, Nothing)
+          SharedFile _ file mid -> (mid, Just file)
+          _                     -> (Nothing, Nothing)
+        attachment = groupFileData =<< shared
+    place <- entryPlace db i chat time eid
     execute db
       "INSERT INTO group_entries (profile, chat_id, place, time, what, member_key, member_name,\
-      \ kind, text, delivery, other_key, other_name, id) VALUES (?, ?, (SELECT COALESCE(MAX(place) + 1, 0)\
-      \ FROM group_entries WHERE profile = ? AND chat_id = ?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\
+      \ kind, text, delivery, other_key, other_name, id, tox_id, file_id, file_info, file_size, file_path,\
+      \ file_done, file_state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\
       \ ON CONFLICT (profile, id) DO UPDATE SET time = excluded.time,\
       \ what = excluded.what, member_key = excluded.member_key, member_name = excluded.member_name,\
       \ kind = excluded.kind, text = excluded.text, delivery = excluded.delivery,\
-      \ other_key = excluded.other_key, other_name = excluded.other_name"
-      ( (i, chat, i, chat, toMillis time, what)
+      \ other_key = excluded.other_key, other_name = excluded.other_name, tox_id = excluded.tox_id,\
+      \ file_id = excluded.file_id, file_info = excluded.file_info, file_size = excluded.file_size,\
+      \ file_path = excluded.file_path, file_done = excluded.file_done, file_state = excluded.file_state"
+      ( (i, chat, place, toMillis time, what)
       :. ( memberKey <$> member, memberName <$> member
          , if kind == Tox.MessageAction then 1 else 0 :: Int, text, delivery )
-      :. (memberKey <$> other, memberName <$> other, idBytes eid) )
+      :. (memberKey <$> other, memberName <$> other, idBytes eid)
+      :. (fromIntegral <$> messageNumber :: Maybe Int64, groupFileId <$> shared, Info.encode <$> (groupFileInfo =<< shared), attachmentSize <$> attachment)
+      :. (attachmentPath <$> attachment, attachmentDone <$> attachment, fileStateName . attachmentState <$> attachment) )
   InviteChanged (ContactId friend) (GroupId chat) invite ->
     execute db
       "INSERT OR REPLACE INTO invites (profile, friend, chat_id, name, data, answered, password, kind)\
@@ -649,8 +1025,8 @@ apply db i = \case
   TextChanged texts (ContactId key) Nothing ->
     execute db (SQLite.Query ("DELETE FROM " <> tableOf texts <> " WHERE profile = ? AND key = ?")) (i, key)
   PairingChanged pairing -> execute db "UPDATE profiles SET pairing = ? WHERE id = ?" (pairing, i)
-  EventAdded (Sync.EventId key) rank bytes ->
-    execute db "INSERT OR IGNORE INTO sync_events (profile, id, rank, bytes) VALUES (?, ?, ?, ?)" (i, key, rank, bytes)
+  DeviceNamed name -> execute db "UPDATE profiles SET device_name = ? WHERE id = ?" (name, i)
+  EventAdded (Sync.EventId key) e bytes -> added db placing i key e bytes
   where
     mutedUntil = \case
       Just (MutedUntil end) -> Just (toMillis end)
@@ -661,7 +1037,23 @@ apply db i = \case
       Declined -> "declined"
       Drafts   -> "drafts"
 
--- | Online if it's not a status.
+-- | A saved status, or online if the number isn't one.
+-- | Where a group entry goes: its own place if it has one, else before the
+-- first newer one, as entries from history are older than what we have.
+entryPlace :: SQLite.Connection -> Int64 -> Text -> UTCTime -> MessageId -> IO Int64
+entryPlace db i chat time (MessageId eid) = SQLite.query db "SELECT place FROM group_entries WHERE profile = ? AND id = ?" (i, eid) >>= \case
+  [Only place] -> pure place
+  _ -> SQLite.query db "SELECT place, time FROM group_entries WHERE profile = ? AND chat_id = ? ORDER BY place DESC LIMIT 1" (i, chat) >>= \case
+    [] -> pure 0
+    (newest, newestTime) : _
+      | newestTime <= (toMillis time :: Integer) -> pure (newest + 1)
+      | otherwise -> do
+          [Only place] <- SQLite.query db "SELECT MIN(place) FROM group_entries WHERE profile = ? AND chat_id = ? AND time > ?" (i, chat, toMillis time)
+          -- Twice, as each row must stay unique on the way.
+          execute db "UPDATE group_entries SET place = -place - 1 WHERE profile = ? AND chat_id = ? AND place >= ?" (i, chat, place)
+          execute db "UPDATE group_entries SET place = -place WHERE profile = ? AND chat_id = ? AND place < 0" (i, chat)
+          pure place
+
 awayOf :: Int -> Tox.UserStatus
 awayOf n = if n >= 0 && n <= fromEnum (maxBound :: Tox.UserStatus) then toEnum n else Tox.Online
 
@@ -676,6 +1068,66 @@ toMillis' = round . (* 1000)
 
 fromMillis' :: Integer -> NominalDiffTime
 fromMillis' = (/ 1000) . fromIntegral
+
+-- | Settings by name: those without a row have their defaults.
+type Named = Map Text SQLite.SQLData
+
+accountSettings :: Named -> AccountSettings
+accountSettings named = AccountSettings
+  { settingAutoAccept = maybe (settingAutoAccept defaults) fromIntegral (integerIn named "auto_accept")
+  , settingTyping = maybe (settingTyping defaults) (/= 0) (integerIn named "typing")
+  }
+  where defaults = clientAccount initialClient
+
+accountRows :: AccountSettings -> [(Text, SQLite.SQLData)]
+accountRows account =
+  [ ("auto_accept", integer (settingAutoAccept account))
+  , ("typing", integer (fromEnum (settingTyping account)))
+  ]
+
+deviceSettings :: Named -> DeviceSettings
+deviceSettings named = DeviceSettings
+  { settingUdp = flag settingUdp "udp"
+  , settingIpv6 = flag settingIpv6 "ipv6"
+  , settingLan = flag settingLan "lan"
+  , settingStay = flag settingStay "stay_online"
+  , settingProxy = Tox.Proxy <$> (proxyKind =<< textIn named "proxy_type") <*> (Text.unpack <$> textIn named "proxy_host")
+      <*> (fromIntegral <$> integerIn named "proxy_port")
+  , settingToxcore = fromMaybe (settingToxcore (clientDevice initialClient)) $
+      textIn named "toxcore" >>= \key -> find ((== key) . toxcoreKey) [minBound ..]
+  }
+  where flag field name = maybe (field (clientDevice initialClient)) (/= 0) (integerIn named name)
+
+-- | Each setting's row, none for one without a value.
+deviceRows :: DeviceSettings -> [(Text, Maybe SQLite.SQLData)]
+deviceRows device =
+  [ ("udp", flag settingUdp), ("ipv6", flag settingIpv6), ("lan", flag settingLan), ("stay_online", flag settingStay)
+  , ("proxy_type", SQLite.SQLText . proxyKindName . Tox.proxyType <$> proxy)
+  , ("proxy_host", SQLite.SQLText . Text.pack . Tox.proxyHost <$> proxy)
+  , ("proxy_port", integer . Tox.proxyPort <$> proxy)
+  , ("toxcore", Just (SQLite.SQLText (toxcoreKey (settingToxcore device))))
+  ]
+  where
+    flag field = Just (integer (fromEnum (field device)))
+    proxy = settingProxy device
+
+integer :: Integral a => a -> SQLite.SQLData
+integer = SQLite.SQLInteger . fromIntegral
+
+integerIn :: Named -> Text -> Maybe Integer
+integerIn named name = case Map.lookup name named of
+  Just (SQLite.SQLInteger n) -> Just (toInteger n)
+  _                          -> Nothing
+
+textIn :: Named -> Text -> Maybe Text
+textIn named name = case Map.lookup name named of
+  Just (SQLite.SQLText t) -> Just t
+  _                       -> Nothing
+
+toxcoreKey :: Toxcore -> Text
+toxcoreKey = \case
+  HsToxcore -> "hs"
+  CToxcore  -> "c"
 
 proxyKindName :: Tox.ProxyType -> Text
 proxyKindName = \case
@@ -759,3 +1211,297 @@ delivery' name = case name of
   "sent"      -> Sent
   "delivered" -> Delivered
   _           -> Pending
+
+-- | The statements 'placed' runs, prepared once for many events.
+data Placing = Placing
+  { placingEvent    :: SQLite.Statement
+  , placingParent   :: SQLite.Statement
+  , placingLatest   :: SQLite.Statement
+  , placingColumns  :: SQLite.Statement
+  , placingChildren :: SQLite.Statement
+    -- ^ Whether an event has children to raise.
+  , placingRaise    :: SQLite.Statement
+  }
+
+withPlacing :: SQLite.Connection -> (Placing -> IO a) -> IO a
+withPlacing db f =
+  SQLite.withStatement db
+    "INSERT OR IGNORE INTO sync_events (profile, id, rank, bytes, graph, kind, time, effective, refers)\
+    \ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)" $ \event ->
+  SQLite.withStatement db "INSERT OR IGNORE INTO sync_parents (profile, child, parent) VALUES (?, ?, ?)" $ \parent ->
+  SQLite.withStatement db
+    "SELECT max(p.effective) FROM sync_parents c CROSS JOIN sync_events p ON p.profile = c.profile AND p.id = c.parent\
+    \ WHERE c.profile = ? AND c.child = ? AND p.graph = ? AND (p.rank < ? OR (p.rank = ? AND p.id < ?))" $ \latest ->
+  SQLite.withStatement db
+    "UPDATE sync_events SET graph = ?, kind = ?, time = ?, refers = ?, effective = ? WHERE profile = ? AND id = ?" $ \columns ->
+  SQLite.withStatement db
+    "SELECT 1 FROM sync_parents c INDEXED BY sync_parents_by_parent\
+    \ CROSS JOIN sync_events e ON e.profile = c.profile AND e.id = c.child\
+    \ WHERE c.profile = :profile AND c.parent = :id AND e.graph = :graph AND e.effective < :effective\
+    \ AND (e.rank > :rank OR (e.rank = :rank AND e.id > :id)) LIMIT 1" $ \children ->
+  SQLite.withStatement db
+    "WITH RECURSIVE below (id, rank) AS (\
+    \ SELECT c.child, e.rank FROM sync_parents c INDEXED BY sync_parents_by_parent\
+    \ CROSS JOIN sync_events e ON e.profile = c.profile AND e.id = c.child\
+    \ WHERE c.profile = :profile AND c.parent = :id AND e.graph = :graph AND e.effective < :effective\
+    \ AND (e.rank > :rank OR (e.rank = :rank AND e.id > :id))\
+    \ UNION\
+    \ SELECT c.child, e.rank FROM below CROSS JOIN sync_parents c INDEXED BY sync_parents_by_parent\
+    \ ON c.profile = :profile AND c.parent = below.id\
+    \ CROSS JOIN sync_events e ON e.profile = c.profile AND e.id = c.child\
+    \ WHERE e.graph = :graph AND e.effective < :effective\
+    \ AND (e.rank > below.rank OR (e.rank = below.rank AND e.id > below.id)))\
+    \ UPDATE sync_events SET effective = :effective WHERE profile = :profile AND id IN (SELECT id FROM below)" $ \raise ->
+  f (Placing event parent latest columns children raise)
+
+-- | Run a prepared statement to the end, and give its rows.
+stepped :: (SQLite.ToRow p, SQLite.FromRow r) => SQLite.Statement -> p -> IO [r]
+stepped statement params = SQLite.withBind statement params (allRows statement)
+
+-- | Like 'stepped', with named parameters.
+steppedNamed :: SQLite.FromRow r => SQLite.Statement -> [SQLite.NamedParam] -> IO [r]
+steppedNamed statement params =
+  (SQLite.bindNamed statement params >> allRows statement) `finally` SQLite.reset statement
+
+allRows :: SQLite.FromRow r => SQLite.Statement -> IO [r]
+allRows statement = SQLite.nextRow statement >>= maybe (pure []) (\r -> (r :) <$> allRows statement)
+
+ran :: SQLite.ToRow p => SQLite.Statement -> p -> IO ()
+ran statement params = void (stepped statement params :: IO [[SQLite.SQLData]])
+
+-- | Fill in the columns and parents of an event in 'sync_events'. Also set the
+-- display time: the latest time of the event and of its ancestors in the same
+-- graph. Only parents that sort before the event by rank and ID count, as in
+-- 'Sync.displayOrder'. Descendants that are earlier get raised to it, when the
+-- event comes after them.
+placed :: Placing -> Int64 -> BS.ByteString -> Sync.Event -> IO ()
+placed placing i key e = placing' placing i key e $ \effective ->
+  True <$ ran (placingColumns placing) (graph, Sync.contentTag (Sync.eventContent e), Sync.eventTime e, refers, effective, i, key)
+  where
+    Sync.GraphId graph = Sync.eventGraph e
+    refers = (\(Sync.EventId r) -> r) <$> Sync.refersTo (Sync.eventContent e)
+
+-- | Add a new event to 'sync_events' with all columns, as 'placed' fills them
+-- in.
+added :: SQLite.Connection -> Placing -> Int64 -> BS.ByteString -> Sync.Event -> BS.ByteString -> IO ()
+added db placing i key e bytes = placing' placing i key e $ \effective -> do
+  ran (placingEvent placing)
+    (i, key, Sync.eventRank e, bytes, graph, Sync.contentTag (Sync.eventContent e), Sync.eventTime e, effective, refers)
+  (> 0) <$> SQLite.changes db
+  where
+    Sync.GraphId graph = Sync.eventGraph e
+    refers = (\(Sync.EventId r) -> r) <$> Sync.refersTo (Sync.eventContent e)
+
+-- | The parents and the display time, then the row, then raising the
+-- descendants if the row is new.
+placing' :: Placing -> Int64 -> BS.ByteString -> Sync.Event -> (Int64 -> IO Bool) -> IO ()
+placing' placing i key e write = do
+  forM_ (Sync.eventParents e) $ \(Sync.EventId parent) -> ran (placingParent placing) (i, key, parent)
+  latest <- stepped (placingLatest placing) (i, key, graph, rank, rank, key)
+  let effective = maximum (Sync.eventTime e : [t | Only (Just t) <- latest])
+  new <- write effective
+  let named = [":profile" SQLite.:= i, ":id" SQLite.:= key, ":rank" SQLite.:= rank, ":graph" SQLite.:= graph, ":effective" SQLite.:= effective]
+  children <- if new then steppedNamed (placingChildren placing) named else pure ([] :: [Only Int])
+  unless (null children) $ void (steppedNamed (placingRaise placing) named :: IO [[SQLite.SQLData]])
+  where
+    Sync.GraphId graph = Sync.eventGraph e
+    rank = Sync.eventRank e
+
+-- | Fill in the sync events from before 'placed' (see the migrations), a
+-- batch at a time, so saving goes on in between. Gives how many it filled.
+fill :: Database -> IO Int
+fill database = readTVarIO (dbFilled database) >>= \case
+  True -> pure 0
+  False -> go 0
+  where
+    go done = using database (\db -> fillSome db 1000 1) >>= \case
+      0 -> done <$ atomically (writeTVar (dbFilled database) True)
+      n -> go (done + n)
+
+-- | Fill in up to this many batches of this many events, each batch in a
+-- transaction, lowest ranks first so parents mostly come before children.
+-- Gives how many it filled.
+fillSome :: SQLite.Connection -> Int -> Int -> IO Int
+fillSome db size = go 0
+  where
+    go done 0 = pure done
+    go done batches = do
+      n <- withTransaction db $ withPlacing db $ \placing -> do
+        -- Fill one profile at a time, using the index by graph.
+        waiting <- query db
+          "SELECT profile, id, bytes FROM sync_events\
+          \ WHERE profile = (SELECT profile FROM sync_events WHERE graph IS NULL LIMIT 1) AND graph IS NULL\
+          \ ORDER BY rank, id LIMIT ?" (Only size)
+        forM_ waiting $ \(i, key, bytes) -> case Sync.decodeEvent bytes of
+          Right e -> placed placing i key e
+          -- Not a sync event. Mark it with an empty graph, so we don't try
+          -- again.
+          Left _ -> execute db "UPDATE sync_events SET graph = x'' WHERE profile = ? AND id = ?" (i :: Int64, key :: BS.ByteString)
+        pure (length waiting)
+      if n == 0 then pure done else go (done + n) (batches - 1 :: Int)
+
+-- | Ask for events for the home or a device. 'reading' reads them and gives
+-- the packets to send.
+asking :: Store -> ContactId -> Session.Reading -> ([BS.ByteString] -> IO ()) -> IO ()
+asking (Store database (ProfileId i)) peer r answer =
+  atomically (writeTQueue (dbReads database) (ForPeer (Asked i peer r answer)))
+
+-- | Ask for a page of a linked conversation, for 'Client.ReadPage'.
+paging :: Store -> Sync.GraphId -> Maybe Key -> Int -> (Client.Event -> IO ()) -> IO ()
+paging (Store database (ProfileId i)) g before n to =
+  atomically (writeTQueue (dbReads database) (ForPage (Paged i g before n to)))
+
+-- | Ask for the account of a linked profile folded from its events, for
+-- 'Client.ReadAccount'.
+folding :: Store -> Sync.GraphId -> (Client.Event -> IO ()) -> IO ()
+folding (Store database (ProfileId i)) g to =
+  atomically (writeTQueue (dbReads database) (ForFold (Folded i g to)))
+
+-- | Read the events that were asked for, as the requests come, and time each
+-- read. Log failed reads and continue.
+reading :: (Text -> IO ()) -> (IO () -> IO ()) -> Database -> IO ()
+reading complain timed database = filled >> forever (do
+  first <- atomically (readTQueue (dbReads database))
+  rest <- atomically (flushTQueue (dbReads database))
+  filled
+  try (timed (answerReads database (first : rest))) >>= \case
+    Right ()                      -> pure ()
+    Left (err :: SQLite.SQLError) -> complain ("Not read: " <> Text.pack (displayException err)))
+  where
+    filled = do
+      t0 <- getCurrentTime
+      n <- fill database
+      t1 <- getCurrentTime
+      when (n > 0) $ complain ("Filled in " <> Text.pack (show n) <> " sync events in "
+        <> Text.pack (show (diffUTCTime t1 t0)))
+
+-- | Answers each read in the order asked. A device takes a later answer as
+-- the end of the ones before. The 'Want's of a peer asked together share
+-- their queries; each 'History' and each page is one query.
+answerReads :: Database -> [Request] -> IO ()
+answerReads database requests = do
+  answerPeers database [a | ForPeer a <- requests]
+  forM_ [p | ForPage p <- requests] $ \p -> paged database p >>= pagedTo p
+  forM_ [f | ForFold f <- requests] $ \f -> folded database f >>= foldedTo f
+
+answerPeers :: Database -> [Asked] -> IO ()
+answerPeers database asked = do
+  found <- fmap Map.fromList . forM (nub (map peerOf wants)) $ \peer@(profile, _) ->
+    (,) peer <$> eventsById database profile
+      (Set.toList (Set.fromList [i | a@Asked { askedReading = Session.ReadEvents is } <- wants, peerOf a == peer, i <- is]))
+  forM_ asked $ \a -> case askedReading a of
+    Session.ReadEvents is -> answered a (Session.eventsAnswer is (Map.findWithDefault Map.empty (peerOf a) found))
+    Session.ReadHistory g before limit -> do
+      walk <- walked database (askedProfile a) before limit
+      answered a (Session.historyAnswer g before limit walk)
+  where
+    wants = [a | a@Asked { askedReading = Session.ReadEvents _ } <- asked]
+    peerOf a = (askedProfile a, askedPeer a)
+    answered a messages =
+      let packets = concatMap (Frame.frames . Sync.encodeMessage) messages
+      in unless (null packets) (askedAnswer a packets)
+
+-- | Answer all waiting reads now, without the reading thread.
+readsWaiting :: Database -> IO ()
+readsWaiting database = fill database >> atomically (flushTQueue (dbReads database)) >>= answerReads database
+
+-- | The number of queries of the reads so far.
+readQueries :: Database -> IO Int
+readQueries = readIORef . dbQueries
+
+queried :: Database -> IO ()
+queried database = atomicModifyIORef' (dbQueries database) (\n -> (n + 1, ()))
+
+-- | The bytes of the events we have, a thousand IDs per query.
+eventsById :: Database -> Int64 -> [Sync.EventId] -> IO (Map Sync.EventId BS.ByteString)
+eventsById database i ids = fmap Map.unions . forM (chunks ids) $ \chunk -> using database $ \db -> do
+  queried database
+  rows <- query db
+    (SQLite.Query ("SELECT id, bytes FROM sync_events WHERE profile = ? AND id IN (" <> Text.intercalate ", " ("?" <$ chunk) <> ")"))
+    (SQLite.SQLInteger i : [SQLite.SQLBlob k | Sync.EventId k <- chunk])
+  pure (Map.fromList [(Sync.EventId k, bytes) | (k, bytes) <- rows])
+  where
+    chunks [] = []
+    chunks xs = let (a, b) = splitAt 1000 xs in a : chunks b
+
+-- | Read the events a 'History' walks, in one query. These are the asked
+-- events and their ancestors, newest first by rank and ID, up to the limit, as
+-- in 'Sync.ancestors'. Each comes with the parents we have.
+walked :: Database -> Int64 -> [Sync.EventId] -> Int -> IO (Map Sync.EventId Session.Walked)
+walked database i before limit = using database $ \db -> do
+  queried database
+  rows <- SQLite.queryNamed db (SQLite.Query q) $
+    [":profile" SQLite.:= i, ":limit" SQLite.:= limit]
+    ++ [name n SQLite.:= k | (n, Sync.EventId k) <- zip [0 :: Int ..] before]
+  pure $ Map.fromListWith (\new old -> old { Session.walkedParents = Session.walkedParents new ++ Session.walkedParents old })
+    [ (Sync.EventId k, Session.Walked (fromIntegral (rank :: Int64)) (Sync.GraphId graph) bytes
+        [(Sync.EventId p, fromIntegral r) | Just p <- [parent], Just (r :: Int64) <- [parentRank]])
+    | (k, rank, graph, bytes, parent, parentRank) <- rows ]
+  where
+    name n = ":asked" <> Text.pack (show n)
+    asked = Text.intercalate ", " [name n | n <- [0 .. length before - 1]]
+    q = "WITH RECURSIVE up (id, rank) AS (\
+        \ SELECT c.parent, p.rank FROM sync_parents c CROSS JOIN sync_events p ON p.profile = c.profile AND p.id = c.parent\
+        \ WHERE c.profile = :profile AND c.child IN (" <> asked <> ")\
+        \ UNION\
+        \ SELECT c.parent, p.rank FROM up CROSS JOIN sync_parents c ON c.profile = :profile AND c.child = up.id\
+        \ CROSS JOIN sync_events p ON p.profile = c.profile AND p.id = c.parent\
+        \ ORDER BY 2 DESC, 1 DESC LIMIT :limit)\
+        \ SELECT w.id, w.rank, w.graph, w.bytes, c.parent, p.rank\
+        \ FROM (SELECT id FROM up UNION SELECT id FROM sync_events WHERE profile = :profile AND id IN (" <> asked <> ")) s\
+        \ CROSS JOIN sync_events w ON w.profile = :profile AND w.id = s.id\
+        \ LEFT JOIN sync_parents c ON c.profile = :profile AND c.child = w.id\
+        \ LEFT JOIN sync_events p ON p.profile = :profile AND p.id = c.parent"
+
+-- | Read a page of a linked conversation, newest first: one more than asked
+-- for, to tell whether the page goes back to the first event.
+-- | Fold the account graph in rank order, a batch of rows at a time, so
+-- saving goes on between them. Events that come meanwhile ask for another
+-- fold if they don't come after these.
+folded :: Database -> Folded -> IO Client.Event
+folded database f = Client.AccountRead <$> folding' (\from -> using database (\db -> queried database >> accountBatch db (foldedProfile f) (foldedGraph f) from))
+
+-- | Fold the account graph in one transaction. The load does this.
+foldedIn :: SQLite.Connection -> Int64 -> Sync.GraphId -> IO Account.AccountState
+foldedIn db i g = folding' (accountBatch db i g)
+
+-- | Fold the batches from the start, each after the last event of the one
+-- before.
+folding' :: (Maybe (Int64, BS.ByteString) -> IO [(Int64, BS.ByteString, BS.ByteString)]) -> IO Account.AccountState
+folding' batch = go Account.emptyAccount Nothing
+  where
+    go state from = do
+      rows <- batch from
+      let state' = foldl' (\s (_, i, bytes) -> either (const s) (\e -> Account.applyEvent (Sync.EventId i) (Sync.eventContent e) s) (Sync.decodeEvent bytes)) state rows
+      case reverse rows of
+        (rank, i, _) : _ | length rows == foldBatch -> go state' (Just (rank, i))
+        _ -> pure state'
+
+-- | The next batch of the account graph by rank, after this event.
+accountBatch :: SQLite.Connection -> Int64 -> Sync.GraphId -> Maybe (Int64, BS.ByteString) -> IO [(Int64, BS.ByteString, BS.ByteString)]
+accountBatch db i (Sync.GraphId graph) from = SQLite.queryNamed db (SQLite.Query q) $
+  [":profile" SQLite.:= i, ":graph" SQLite.:= graph, ":limit" SQLite.:= foldBatch]
+  ++ concat [[":rank" SQLite.:= rank, ":id" SQLite.:= key] | Just (rank, key) <- [from]]
+  where
+    q = "SELECT rank, id, bytes FROM sync_events WHERE profile = :profile AND graph = :graph"
+      <> maybe "" (const " AND (rank, id) > (:rank, :id)") from
+      <> " ORDER BY rank, id LIMIT :limit"
+
+-- | Rows of the account graph per transaction of a fold.
+foldBatch :: Int
+foldBatch = 1000
+
+paged :: Database -> Paged -> IO Client.Event
+paged database p = using database $ \db -> do
+  queried database
+  rows <- SQLite.queryNamed db (SQLite.Query q) $
+    [":profile" SQLite.:= pagedProfile p, ":graph" SQLite.:= graph, ":limit" SQLite.:= (pagedSize p + 1)]
+    ++ concat [[":rank" SQLite.:= rank, ":effective" SQLite.:= effective, ":id" SQLite.:= key] | Just (rank, effective, Sync.EventId key) <- [pagedBefore p]]
+  pure (Client.EventsPaged (pagedGraph p) (length rows <= pagedSize p) (take (pagedSize p) rows))
+  where
+    Sync.GraphId graph = pagedGraph p
+    -- By rank, so it stops after the page. Without a key, SQLite takes the
+    -- index by time and sorts the whole graph.
+    q = "SELECT effective, bytes FROM sync_events INDEXED BY sync_events_by_graph WHERE profile = :profile AND graph = :graph"
+      <> maybe "" (const " AND (rank, effective, id) < (:rank, :effective, :id)") (pagedBefore p)
+      <> " ORDER BY rank DESC, effective DESC, id DESC LIMIT :limit"

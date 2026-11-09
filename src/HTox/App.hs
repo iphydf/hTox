@@ -1,5 +1,6 @@
 {-# LANGUAGE LambdaCase        #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE StrictData        #-}
 {-# LANGUAGE TupleSections     #-}
 {-# LANGUAGE TypeApplications  #-}
 -- | App state, the actions widgets fire, and the Tox behind them.
@@ -11,14 +12,17 @@ import           Control.Concurrent        (ThreadId, forkIO, killThread,
                                             threadDelay)
 import           Control.Concurrent.Chan   (newChan, readChan, writeList2Chan)
 import           Control.Concurrent.MVar   (MVar, modifyMVar, modifyMVar_,
-                                            newMVar, readMVar, withMVar)
+                                            newEmptyMVar, newMVar, readMVar,
+                                            takeMVar, tryPutMVar, tryTakeMVar,
+                                            withMVar)
 import           Control.Exception         (Exception (..), IOException,
                                             SomeException (..), evaluate,
-                                            onException, throwIO, try)
-import           Control.Monad             (forM, forM_, forever, join, unless,
-                                            void, when, (<=<))
+                                            finally, onException, throwIO, try)
+import           Control.Monad             (forM, forM_, forever, guard, join,
+                                            unless, void, when, (<=<))
 import           Crypto.Saltine.Core.Utils (randomByteString)
 import qualified Data.ByteString           as BS
+import qualified Data.ByteString.Base16    as Base16
 import qualified Data.ByteString.Internal  as BS
 import           Data.Char                 (toLower)
 import           Data.Int                  (Int16)
@@ -31,6 +35,7 @@ import           Data.Maybe                (catMaybes, fromMaybe, isJust,
                                             isNothing)
 import qualified Data.Set                  as Set
 import qualified Data.Text                 as Text
+import qualified Data.Text.Encoding        as Text
 import qualified Data.Text.IO              as Text
 import           Data.Time                 (NominalDiffTime, UTCTime,
                                             addUTCTime, defaultTimeLocale,
@@ -41,6 +46,7 @@ import           Data.Time.Clock.POSIX     (utcTimeToPOSIXSeconds)
 import qualified Data.Vector.Storable      as V
 import           Data.Word                 (Word64)
 import           Foreign.ForeignPtr        (castForeignPtr)
+import           GHC.Clock                 (getMonotonicTime)
 import           GHC.Conc                  (labelThread, myThreadId)
 import           Hatter                    (CallButton (..),
                                             LifecycleEvent (..), MobileApp (..),
@@ -59,9 +65,9 @@ import           Hatter.BottomSheet        (BottomSheetAction (..),
                                             BottomSheetConfig (..),
                                             showBottomSheet)
 import           Hatter.CallAudio          (CallAudio, CallRoute, CallTone (..),
-                                            playCallAudio, setCallRoute,
-                                            setCallTone, startCallAudio,
-                                            stopCallAudio)
+                                            callAudioLatency, playCallAudio,
+                                            setCallRoute, setCallTone,
+                                            startCallAudio, stopCallAudio)
 import qualified Hatter.CallAudio          as CallAudio
 import           Hatter.CallVideo          (CallCamera, VideoFrame (..),
                                             showVideoFrame, startCallCamera,
@@ -71,8 +77,6 @@ import           Hatter.DeviceInfo         (DeviceInfo (..), getDeviceInfo)
 import           Hatter.Dialog             (DialogAction (..),
                                             DialogConfig (..), showDialog)
 import           Hatter.FilesDir           (getAppFilesDir)
-import           Hatter.Http               (HttpMethod (..), HttpRequest (..),
-                                            HttpResponse (..), performRequest)
 import           Hatter.Location           (LocationData (..),
                                             startLocationUpdates,
                                             stopLocationUpdates)
@@ -96,28 +100,35 @@ import           System.FilePath           (dropExtension, takeDirectory,
                                             takeExtension, takeFileName, (</>))
 import           System.IO                 (IOMode (..), hFileSize, withFile)
 import qualified Tox.Application.Tox       as Tox
-import           Tox.AV                    (Picture (..))
+import           Tox.AV                    (AudioFrame (AudioFrame),
+                                            Picture (..))
 import           Tox.Client                (initialClient)
 import qualified Tox.Client.Avatars        as Avatars
 import qualified Tox.Client.Debug          as Debug
 import           Tox.Client.Export         (exportSave)
-import qualified Tox.Client.Formats        as Formats
+import qualified Tox.Client.Home           as Home
 import           Tox.Client.Identicon      (identicon, identiconPng)
-import           Tox.Client.Import         (ImportError (..), importSave)
+import           Tox.Client.Import         (ImportError (..), importSave,
+                                            unlockSave)
 import           Tox.Client.Locations      (location, mapsUri)
 import qualified Tox.Client.Network        as Network
-import           Tox.Client.Nodes          (Node, builtIn, nodesUrl, readNodes)
+import           Tox.Client.Nodes          (builtIn)
 import           Tox.Client.Pictures       (PictureFormat (..), pictureFormat,
                                             pictureFormats)
 import           Tox.Client.Qoi            (isQoi, qoiBitmap, qoiSize)
 import           Tox.Client.QrCode         (toxIdQr)
+import qualified Tox.Client.Toxcore        as Toxcore
+import           Tox.Client.Types          (entryText, shownMessage)
 import qualified Tox.Client.Update         as Client
 import qualified Tox.Core.Lanes            as Lanes
 import           Tox.Core.Lanes            (Lanes)
+import qualified Tox.Sync.Id               as Sync
 import qualified Tox.Sync.Pairing          as Pairing
 
 import           HTox.Links                (findLinks)
 import           HTox.Model
+import           HTox.Playback             (Output (..), pumpAudio)
+import           HTox.Private              (private)
 import qualified HTox.Store                as Store
 import           HTox.Theme                (dp, theme)
 import           HTox.View
@@ -218,7 +229,8 @@ notify hub pid owns old new = do
       Just c | callPhase c == Ringing, not (modelShown model) -> Just c
       _                                                       -> Nothing
 
--- | Nothing when the profile goes away.
+-- | Records a profile's connection to Tox ('Nothing' once the profile stops),
+-- and shows the best of all profiles' in the service notification.
 connected :: Hub -> ProfileId -> Maybe Connection -> IO ()
 connected hub pid connection = modifyMVar_ (hubConnections hub) $ \known -> do
   let known' = Map.alter (const connection) pid known
@@ -239,7 +251,8 @@ debugSampleSeconds :: Int
 debugSampleSeconds = 10
 
 
--- | Each profile's Tox and what its model holds, and the rest once.
+-- | Each profile's Tox and what its model holds, and the process's numbers
+-- once.
 debugSample :: Map.Map ProfileId Session -> IO ([(Text.Text, Int)], Map.Map Text.Text Debug.Report)
 debugSample sessions = do
   measured <- forM (Map.toList sessions) $ \(ProfileId pid, s) -> do
@@ -260,6 +273,15 @@ callNotification = "call"
 
 pcmBytes :: V.Vector Int16 -> BS.ByteString
 pcmBytes pcm = let (p, n) = V.unsafeToForeignPtr0 pcm in BS.fromForeignPtr0 (castForeignPtr p) (n * 2)
+
+-- | Where Hatter plays call audio.
+callOutput :: Output
+callOutput = Output
+  { outPlay = \(AudioFrame rate channels pcm) -> playCallAudio rate channels (pcmBytes pcm)
+  , outLatency = callAudioLatency
+  , outClock = getMonotonicTime
+  , outSleep = threadDelay
+  }
 
 bytesPcm :: BS.ByteString -> V.Vector Int16
 bytesPcm bytes = let (p, n) = BS.toForeignPtr0 bytes in V.unsafeFromForeignPtr0 (castForeignPtr p) (n `div` 2)
@@ -298,13 +320,15 @@ data Picking = ForPicture | ForFile | ForProfile | ForBackup
   deriving (Eq)
 
 data Media = Media
-  { mediaAudio  :: IORef (Maybe CallAudio)
-  , mediaCamera :: IORef (Maybe CallCamera)
-  , mediaMuted  :: IORef Bool
+  { mediaAudio   :: IORef (Maybe CallAudio)
+  , mediaCamera  :: IORef (Maybe (CallCamera, ThreadId))
+    -- ^ Filming, and sending what it films.
+  , mediaMuted   :: IORef Bool
+  , mediaPlayers :: IORef [ThreadId] -- ^ Playing the call's audio and showing its video.
   }
 
-callMedia :: Network.Network -> Media -> (Route -> [Route] -> IO ()) -> Model -> Model -> IO ()
-callMedia network media onRoutes old new = do
+callMedia :: Lanes -> Network.Network -> Media -> (Route -> [Route] -> IO ()) -> Model -> Model -> IO ()
+callMedia lanes network media onRoutes old new = do
   case (talking old, talking new) of
     (Nothing, Just cid) -> do
       let speaker = callRoute (modelPhoneCall new) == Speaker
@@ -314,31 +338,53 @@ callMedia network media onRoutes old new = do
       started <- startCallAudio audioRate audioFrame speaker sending $ \route routes ->
         onRoutes (fromCallRoute route) (map fromCallRoute routes)
       writeIORef (mediaAudio media) (Just started)
-    (Just _, Nothing) -> stopping (mediaAudio media) stopCallAudio
+      players <- sequence
+        [ forkNamed "htox call audio" (pumpAudio lanes callOutput (Network.pullAudio network cid))
+        , forkNamed "htox call video" (showPictures lanes network cid)
+        ]
+      writeIORef (mediaPlayers media) players
+    (Just _, Nothing) -> do
+      readIORef (mediaPlayers media) >>= mapM_ killThread
+      writeIORef (mediaPlayers media) []
+      stopping (mediaAudio media) stopCallAudio
     _ -> pure ()
   -- Restart with the other camera when the user flips it.
   when (filming old /= filming new) $ do
-    stopping (mediaCamera media) stopCallCamera
+    stopping (mediaCamera media) (\(camera, sender) -> stopCallCamera camera >> killThread sender)
     forM_ (filming new) $ \(cid, backCamera) -> do
+      -- The latest frame waits for its own thread to send it, so the camera
+      -- never waits for the encoder, and frames it films meanwhile are
+      -- left out.
+      latest <- newEmptyMVar
+      sender <- forkNamed "htox call camera" . forever $ takeMVar latest >>= Network.sendVideo network cid . framePicture
       started <- startCallCamera (not backCamera) $ \frame -> do
         -- Mirror our own view (the friend gets it unmirrored).
         showVideoFrame selfStream (if backCamera then frame else mirrored frame)
-        Network.sendVideo network cid (framePicture frame)
-      writeIORef (mediaCamera media) (Just started)
+        tryTakeMVar latest >> void (tryPutMVar latest frame)
+      writeIORef (mediaCamera media) (Just (started, sender))
   writeIORef (mediaMuted media) (maybe False callMuted (clientCall (modelClient new)))
-  let tone model = case callPhase <$> clientCall (modelClient model) of
-        Just Ringing | modelShown model -> Ringtone
-        Just Calling                    -> Ringback
-        _                               -> Quiet
+  let tone model = case clientCall (modelClient model) of
+        Just c | isJust (callDevice c)                 -> Quiet
+               | callPhase c == Ringing, modelShown model -> Ringtone
+               | callPhase c == Calling                -> Ringback
+        _                                              -> Quiet
   when (tone old /= tone new) $ setCallTone (tone new)
   where
+    -- Not one a linked device took: we only relay that.
     talking model = case clientCall (modelClient model) of
-      Just c | Talking _ <- callPhase c -> Just (callTarget c)
-      _                                 -> Nothing
+      Just c | Talking _ <- callPhase c, isNothing (callDevice c) -> Just (callTarget c)
+      _ -> Nothing
     filming model = case clientCall (modelClient model) of
       Just c | callCamera c -> (, callBackCamera (modelPhoneCall model)) <$> talking model
       _                     -> Nothing
     stopping ref stop = readIORef ref >>= mapM_ stop >> writeIORef ref Nothing
+
+-- | Every 16 ms, about a screen refresh, shows the call's picture that's due
+-- by the time the next one shows.
+showPictures :: Lanes -> Network.Network -> ContactId -> IO ()
+showPictures lanes network cid = forever $ do
+  threadDelay 16000
+  Network.dueVideo network cid 33 >>= mapM_ (Lanes.timed lanes "Call video display" . showVideoFrame peerStream . pictureFrame)
 
 fromCallRoute :: CallRoute -> Route
 fromCallRoute = \case
@@ -428,6 +474,9 @@ data ContactActions = ContactActions
   , caForwardTo :: Action
   , caCallBack  :: Action
   , caPictures  :: Action
+  , caHideZero  :: Action
+  , caHold      :: Action
+    -- ^ The chat list's menu of the chat.
   }
 
 data GroupActions = GroupActions
@@ -446,6 +495,9 @@ data GroupActions = GroupActions
   , gaVoice     :: Action
   , gaRelayBot  :: Action
   , gaStopRelay :: Action
+  , gaPictures  :: Action
+  , gaHold      :: Action
+    -- ^ As 'caHold'.
   }
 
 data InviteActions = InviteActions
@@ -454,7 +506,7 @@ data InviteActions = InviteActions
   , iaDecline :: Action
   }
 
-newtype ToxFailed = ToxFailed Tox.NewError
+newtype ToxFailed = ToxFailed Toxcore.StartError
   deriving (Show)
 
 instance Exception ToxFailed where
@@ -467,8 +519,6 @@ data Hub = Hub
   , hubSessions    :: MVar (Map.Map ProfileId Session)
   , hubShown       :: IORef ProfileId
   , hubRedraw      :: IORef (IO ())
-  , hubNodes       :: IORef [Node]
-  , hubFetched     :: IORef Bool
   , hubMedia       :: Media
   , hubCall        :: IORef (Maybe (ProfileId, Call))
     -- ^ Profile with the call, and the call. There's at most 1 (we have 1
@@ -477,38 +527,59 @@ data Hub = Hub
   , hubNamed       :: IORef Bool
     -- ^ Name the profile in notifications (more than 1 is online).
   , hubWatch       :: ThreadId
+  , hubWriting     :: ThreadId
+    -- ^ Writes what the profiles save, so their events don't wait for it.
+  , hubReading     :: ThreadId
+    -- ^ Reads events for the homes and devices that ask.
   , hubLanes       :: Lanes
     -- ^ Time hTox spends on each kind of work, in all profiles.
   , hubSummaries   :: IORef (Map.Map ProfileId ProfileSummary)
     -- ^ Of each profile online, for the others to show without waiting for
     -- its model.
+  , hubEngines     :: [Toxcore.Engine]
+  , hubWaits       :: IORef Waits
+  , hubDrawn       :: IORef (Maybe (Client.Chat, Int))
+    -- ^ The open chat in the last render, and how many messages it had.
+  }
+
+-- | The waits we time for the log. Each ends with a render that shows the
+-- chat, or more of its messages. Each has the time it started.
+data Waits = Waits
+  { waitOpening :: Maybe (Client.Chat, Double)
+  , waitPaging  :: Maybe (Client.Chat, Double, Int)
   }
 
 data Session = Session
   { sessionModel   :: MVar Model
   , sessionNetwork :: Network.Network
+  , sessionStarted :: DeviceSettings
+    -- ^ What its Tox started with.
   , sessionFire    :: Event -> IO ()
   , sessionStop    :: IO ()
   }
 
--- | Others that can't start stay offline.
-newHub :: IORef (IO ()) -> IO Hub
-newHub redraw = do
+-- | Puts every profile online. It fails if the shown one can't go online,
+-- while others that can't stay offline.
+newHub :: [Toxcore.Engine] -> IORef (IO ()) -> IO Hub
+newHub engines redraw = do
   dir <- getAppFilesDir
   key <- databaseKey >>= \case
     DatabaseKey key -> pure (Just key)
     NoKeyStore      -> pure Nothing
     KeyStoreFailed  -> throwIO Store.Locked
-  database <- Store.open key (dir </> "tox.db")
+  database <- logTime "Opened the database" (Store.open key (dir </> "tox.db"))
+  Store.guardUiThread database platformLog
+  Store.logTo database platformLog
   mapM_ (createDirectoryIfMissing True) [dir </> "received", dir </> "sent"]
   shown <- Store.activeProfile database
-  -- Last fetched node list, until we fetch a new one.
-  cached <- either (const Nothing) readNodes <$> try @IOException (BS.readFile (dir </> "nodes.json"))
+  platformLog ("Showing profile " <> profileTag shown <> ", as last chosen")
   sessions <- newMVar Map.empty
-  media <- Media <$> newIORef Nothing <*> newIORef Nothing <*> newIORef False
+  media <- Media <$> newIORef Nothing <*> newIORef Nothing <*> newIORef False <*> newIORef []
+  lanes <- Lanes.newLanes
+  writing <- forkNamed "htox writing" (Store.writing platformLog (Lanes.timed lanes "Writing") database)
+  reading <- forkNamed "htox reading" (Store.reading platformLog (Lanes.timed lanes "Reading") database)
   -- With stay online off, stop a while after hTox is closed (not during a
   -- call).
-  lanes <- Lanes.newLanes
   watchThread <- forkNamed "htox stay online" $ do
     let watch since = do
           threadDelay 5000000
@@ -519,9 +590,9 @@ newHub redraw = do
             else if diffUTCTime now since >= stayGrace then stopBackground else watch since
     getCurrentTime >>= watch
   hub <- Hub database dir sessions
-    <$> newIORef shown <*> pure redraw <*> newIORef (fromMaybe builtIn cached) <*> newIORef False
+    <$> newIORef shown <*> pure redraw
     <*> pure media <*> newIORef Nothing <*> newMVar Map.empty <*> newIORef False <*> pure watchThread
-    <*> pure lanes <*> newIORef Map.empty
+    <*> pure writing <*> pure reading <*> pure lanes <*> newIORef Map.empty <*> pure engines <*> newIORef (Waits Nothing Nothing) <*> newIORef Nothing
   -- Where time and memory went, kept in files for the debug export, and once
   -- a minute in the log for whoever reads it.
   logged <- newIORef Map.empty
@@ -538,7 +609,7 @@ newHub redraw = do
   setServiceStatus (connectionText Offline)
   -- If the shown profile can't go online, stop the watch too, or it stops
   -- the app while the user is about to try again.
-  void (sessionFor hub shown) `onException` killThread watchThread
+  void (sessionFor hub shown) `onException` mapM_ killThread [watchThread, writing, reading]
   others <- filter (/= shown) . map accountId <$> Store.profiles database
   forM_ others $ \pid -> try @SomeException (sessionFor hub pid) >>= \case
     Left err -> platformLog ("A profile didn't go online: " <> Text.pack (displayException err))
@@ -550,6 +621,9 @@ stopHub :: Hub -> IO ()
 stopHub hub = do
   killThread (hubWatch hub)
   modifyMVar_ (hubSessions hub) $ \sessions -> Map.empty <$ mapM_ sessionStop sessions
+  killThread (hubWriting hub)
+  killThread (hubReading hub)
+  Store.flush (hubDatabase hub)
 
 -- | Goes online first if it isn't.
 sessionFor :: Hub -> ProfileId -> IO Session
@@ -578,33 +652,37 @@ online hub pid = do
   let store = Store.profileStore (hubDatabase hub) pid
       redraw = redrawIfShown hub pid
       lanes = hubLanes hub
-  model <- newMVar =<< Store.load store
+  -- The other devices of a linked account see this name for this device. It
+  -- has the name the user gave the device, and the app (the user may link
+  -- more than one here).
+  own <- (<> " (hTox)") . diName <$> getDeviceInfo
+  let named what = what <> " profile " <> Text.pack (show (let ProfileId i = pid in i))
+  model <- newMVar . (\loaded -> loaded { modelDevice = own }) =<< logTime (named "Loaded") (Store.load store)
   void (summarised hub pid model)
   identity <- Store.identity store
   settings <- clientDevice . modelClient <$> readMVar model
   -- Cancel a call that was ringing when hTox last stopped.
   cancelNotification (keyed pid callNotification)
-  nodes <- readIORef (hubNodes hub)
-  network <- either (throwIO . ToxFailed) pure =<< Network.start platformLog lanes identity settings (hubDir hub </> "received") nodes
+  kept <- (\m -> [(kind, saved) | (kind, _, saved) <- Client.rejoining (modelClient m)]) <$> readMVar model
+  let engine = fromMaybe Toxcore.hsToxcore (find ((== settingToxcore settings) . Toxcore.engineToxcore) (hubEngines hub))
+  network <- either (throwIO . ToxFailed) pure
+    =<< logTime (named "Started Tox for") (Network.start platformLog lanes engine identity settings kept (hubDir hub </> "received") builtIn)
   unless (isJust identity) $ Network.identityOf network >>= Store.saveIdentity store
-  Network.onMedia network Network.Media
-    { Network.playAudio = \rate channels pcm -> do
-        waiting <- Lanes.timed lanes "Call audio playback" $ playCallAudio rate channels (pcmBytes pcm)
-        -- How far behind the audio plays, as a lane for its worst and average.
-        Lanes.took lanes "Call audio behind" (fromIntegral waiting * 1000000)
-    , Network.showVideo = Lanes.timed lanes "Call video display" . showVideoFrame peerStream . pictureFrame
-    }
   -- Run Tox commands in order on their own thread (Tox may be slow, and a
   -- tap shouldn't wait for it).
   asked <- newChan
   let fire event = do
+        case event of
+          Open (Chat cid) -> openingIn hub (Client.FriendChat cid)
+          Open (GroupChat gid) -> openingIn hub (Client.GroupChat gid)
+          _ -> pure ()
         (commands, busy, device, owns) <- Lanes.timed lanes ("Event " <> Network.constructor event) . modifyMVar model $ \old -> do
           let (new, commands) = update event old
-          Lanes.timed lanes "Saving" $ Store.save store (modelClient old) (modelClient new)
+          (case event of DraftChanged {} -> Store.saveDraft; _ -> Store.save) store (modelClient old) (modelClient new)
           owns <- claimCall hub pid old new
           notify hub pid owns old new
           -- Fork (the platform reports routes while we hold the model).
-          when owns $ callMedia network (hubMedia hub)
+          when owns $ callMedia lanes network (hubMedia hub)
             (\route routes -> void . forkNamed "htox route change" $ fire (RoutesChanged route routes) >> redraw)
             old new
           let was = modelClient old
@@ -621,14 +699,25 @@ online hub pid = do
         forM_ device $ \d -> do
           others <- Map.elems . Map.delete pid <$> readMVar (hubSessions hub)
           forM_ others (`sessionFire` ClientEvent (Client.SetDevice d))
+  -- Each command runs once what it changed is written, as Tox can't take it
+  -- back.
   askingThread <- Network.looping network "Asking Tox" $
-    readChan asked >>= (\c -> Lanes.timed lanes ("Command " <> Network.constructor c) (Network.perform network c)) >>= mapM_ (fire . ClientEvent) >> redraw
-  networkThreads <- Network.run network (\event -> fire (ClientEvent event) >> redraw)
-  -- For the call timer and ring timeout, and to measure again on the debug
-  -- screen.
+    readChan asked >>= \case
+      -- Read from the database on the reading thread.
+      Client.ReadSync cid r -> Store.asking store cid r (void . Network.perform network . Client.SendSync cid)
+      Client.ReadPage g before n -> Store.paging store g before n (\e -> fire (ClientEvent e) >> redraw)
+      Client.ReadThread g n -> Store.paging store g Nothing n (\e -> fire (ClientEvent (Client.asThreadRead e)) >> redraw)
+      Client.ReadAccount g -> Store.folding store g (\e -> fire (ClientEvent e) >> redraw)
+      c -> (Store.written (hubDatabase hub) >> Lanes.timed lanes ("Command " <> Network.constructor c) (Network.perform network c))
+        >>= mapM_ (fire . ClientEvent) >> redraw
+  -- Its first event makes the chats (from the sync events on a linked device).
+  networkThreads <- logTime (named "Ran Tox for") (Network.run network (\event -> Store.recalled store event >>= fire . ClientEvent >> redraw))
+  -- For the call timer and ring timeout, to say we stopped typing, and to
+  -- measure again on the debug screen.
   tickThread <- forkNamed "htox ticker" . forever $ do
     threadDelay 1000000
-    ticking <- (\m -> isJust (clientCall (modelClient m)) || modelScreen m == DebugScreen) <$> readMVar model
+    ticking <- (\m -> isJust (clientCall (modelClient m)) || not (Map.null (clientTypingTo (modelClient m)))
+                     || modelScreen m == DebugScreen) <$> readMVar model
     when ticking $ getCurrentTime >>= fire . ClientEvent . Client.Tick >> redraw
   let stop = modifyMVar_ model $ \current -> do
         mapM_ killThread (askingThread : tickThread : networkThreads)
@@ -640,7 +729,62 @@ online hub pid = do
           { modelClient = initialClient { clientDevice = clientDevice client, clientProfile = clientProfile client } }
         connected hub pid Nothing
         pure current
-  pure (Session model network fire stop)
+  pure (Session model network settings fire stop)
+
+-- | Start to time the opening of a chat.
+openingIn :: Hub -> Client.Chat -> IO ()
+openingIn hub chat = getMonotonicTime >>= \t0 -> modifyIORef' (hubWaits hub) (\w -> w { waitOpening = Just (chat, t0) })
+
+-- | Start to time a page of the chat with this many messages, unless we time
+-- one of that chat already.
+pagingIn :: Hub -> Client.Chat -> Int -> IO ()
+pagingIn hub chat n = getMonotonicTime >>= \t0 -> modifyIORef' (hubWaits hub) (\w -> w { waitPaging = case waitPaging w of
+  Just old@(c, _, _) | c == chat -> Just old
+  _ -> Just (chat, t0, n) })
+
+-- | Log how long the user waited for an opened chat, or for older messages
+-- of the open chat. We check after each render, against the chat it drew.
+timed :: Hub -> IO ()
+timed hub = do
+  drawn <- readIORef (hubDrawn hub)
+  now <- getMonotonicTime
+  let ms t0 = Text.pack (show (round ((now - t0) * 1000) :: Int)) <> " ms"
+      shownChat = fst <$> drawn
+  said <- atomicModifyIORef' (hubWaits hub) $ \w ->
+    let (opened, opening) = case waitOpening w of
+          Just (chat, t0) | shownChat == Just chat -> (["Opened chat " <> chatTag chat <> " in " <> ms t0], Nothing)
+          other -> ([], other)
+        (paged, paging) = case waitPaging w of
+          Just (chat, t0, n)
+            | shownChat /= Just chat -> ([], Nothing)
+            | maybe 0 snd drawn > n -> (["Loaded older page of " <> chatTag chat <> " in " <> ms t0], Nothing)
+          other -> ([], other)
+    in (Waits opening paging, opened ++ paged)
+  mapM_ platformLog said
+
+-- | The profile's number, for the log.
+profileTag :: ProfileId -> Text.Text
+profileTag (ProfileId i) = Text.pack (show i)
+
+-- | The start of the chat's key. The log tells chats apart by it.
+chatTag :: Client.Chat -> Text.Text
+chatTag = \case
+  Client.FriendChat (ContactId key) -> Text.take 8 key
+  Client.GroupChat (GroupId key)    -> Text.take 8 key
+
+-- | The number of messages or entries the chat has.
+shownIn :: Model -> Client.Chat -> Int
+shownIn m = \case
+  Client.FriendChat cid -> maybe 0 (length . contactMessages) (Map.lookup cid (clientContacts (modelClient m)))
+  Client.GroupChat gid  -> maybe 0 (length . groupEntries) (Map.lookup gid (clientGroups (modelClient m)))
+
+-- | Run an action and log how long it took. We use it to time the start.
+logTime :: Text.Text -> IO a -> IO a
+logTime what act = do
+  t0 <- getMonotonicTime
+  result <- act
+  t1 <- getMonotonicTime
+  result <$ platformLog (what <> " in " <> Text.pack (show (round ((t1 - t0) * 1000) :: Int)) <> " ms")
 
 -- | Whether its summary changed.
 summarised :: Hub -> ProfileId -> MVar Model -> IO Bool
@@ -658,89 +802,145 @@ claimCall hub pid old new = atomicModifyIORef' (hubCall hub) $ \owner -> case (c
   (Just _, Nothing) | (fst <$> owner) == Just pid -> (Nothing, True)
   _                                               -> (owner, False)
 
--- | Shows why hTox didn't start, with a button to try again.
-app :: IO MobileApp
-app = do
+-- | The app, or why hTox didn't start, with a button to try again.
+app :: [Toxcore.Engine] -> IO MobileApp
+app engines = do
   actions <- newActionState
   -- Running app, and how to stop it to show another profile.
   started <- newIORef Nothing
   failure <- newIORef Text.empty
+  starting <- newIORef False
+  -- Queue of app callbacks for after the start.
+  waiting <- newIORef []
+  -- Whether the app is in front, by the last start or stop.
+  front <- newIORef False
+  -- Work for the UI thread from other threads.
+  forUi <- newIORef []
   redraw <- newIORef (pure ())
   hub <- newIORef Nothing
-  let start = try (hubbed >>= \h -> running actions h switch restart) >>= \case
-        Right a -> writeIORef started (Just a)
-        Left err@(SomeException inner) -> do
-          platformLog ("hTox didn't start: " <> Text.pack (displayException err))
-          -- Without the backtrace (that's in the log).
-          writeIORef failure (Text.pack (displayException inner))
+  let redrawn = join (readIORef redraw)
+      -- Load profiles on their own thread, and show the start screen
+      -- meanwhile. Only one start runs at a time.
+      start = atomicModifyIORef' starting (True,) >>= \already -> unless already . void . forkNamed "htox start" $ do
+        t0 <- getCurrentTime
+        try (hubbed >>= \h -> running actions h switch restart onUi) >>= \case
+          Right a -> writeIORef failure Text.empty >> writeIORef started (Just a)
+          Left err@(SomeException inner) -> do
+            platformLog ("hTox didn't start: " <> Text.pack (displayException err))
+            -- Without the backtrace (that's in the log).
+            writeIORef failure (Text.pack (displayException inner))
+        t1 <- getCurrentTime
+        platformLog ("Started in " <> Text.pack (show (diffUTCTime t1 t0)))
+        writeIORef starting False
+        readIORef front >>= flip when (inApp (`onLifecycle` Start))
+        atomicModifyIORef' waiting ([],) >>= mapM_ inApp . reverse
+        redrawn
       hubbed = readIORef hub >>= \case
         Just h -> pure h
-        Nothing -> newHub redraw >>= \h -> h <$ writeIORef hub (Just h)
+        Nothing -> newHub engines redraw >>= \h -> h <$ writeIORef hub (Just h)
       -- Show the newly chosen profile. All stay online.
       switch = do
         readIORef started >>= mapM_ snd
         writeIORef started Nothing
         start
-        inApp (`onLifecycle` Start)
-        join (readIORef redraw)
+        redrawn
       -- Restart all profiles (Tox takes some settings only at the start).
-      restart = do
+      restart = void . forkNamed "htox restart" $ do
         readIORef hub >>= mapM_ stopHub
         writeIORef hub Nothing
         switch
-      inApp f = readIORef started >>= mapM_ (f . maContext . fst)
+      inApp f = readIORef started >>= \case
+        Just (a, _) -> f (maContext a)
+        Nothing -> atomicModifyIORef' waiting (\w -> (f : w, ()))
+      onUi act = atomicModifyIORef' forUi (\w -> (act : w, ())) >> redrawn
   start
-  -- The app is in front when this is pressed, so tell the new app.
-  retry <- runActionM actions (createAction (start >> inApp (`onLifecycle` Start)))
+  retry <- runActionM actions (createAction start)
   device <- getDeviceInfo
   pure MobileApp
     { maContext = loggingMobileContext
-        { onLifecycle = \event -> inApp (`onLifecycle` event)
+        { onLifecycle = \event -> do
+            case event of
+              Start -> writeIORef front True
+              Stop  -> writeIORef front False
+              _     -> pure ()
+            readIORef started >>= mapM_ (\(a, _) -> onLifecycle (maContext a) event)
         , onBack = readIORef started >>= maybe (pure False) (onBack . maContext . fst)
         , onNotificationOpened = \key -> inApp (`onNotificationOpened` key)
         , onCallButton = \key button -> inApp (\c -> onCallButton c key button)
         , onFilePicked = \picked -> inApp (`onFilePicked` picked)
         , onPicturePicked = \png -> inApp (`onPicturePicked` png)
-        , onRendered = \ns -> readIORef hub >>= mapM_ (\h -> Lanes.took (hubLanes h) "Render" ns)
+        , onRendered = \ns -> readIORef hub >>= mapM_ (\h -> Lanes.took (hubLanes h) "Render" ns >> timed h)
         }
     , maActionState = actions
-    , maView = \state -> writeIORef redraw (userRequestRedraw state) >> readIORef started >>= \case
-        Just (a, _) -> maView a state
-        Nothing -> do
-          dark <- isDarkMode
-          startFailure (theme (diScreenDensity device) (fromIntegral (diScreenWidth device)) dark) retry
-            <$> readIORef failure
+    -- Each render is on the UI thread, so that's where 'forUi' runs.
+    , maView = \state -> do
+        writeIORef redraw (userRequestRedraw state)
+        atomicModifyIORef' forUi ([],) >>= sequence_ . reverse
+        readIORef started >>= \case
+          Just (a, _) -> maView a state
+          Nothing -> do
+            dark <- isDarkMode
+            let t = theme (diScreenDensity device) (fromIntegral (diScreenWidth device)) dark
+            readIORef starting >>= \case
+              True  -> pure (startScreen t)
+              False -> startFailure t retry <$> readIORef failure
     }
 
 -- | App showing a profile, and how to stop it.
-running :: ActionState -> Hub -> IO () -> IO () -> IO (MobileApp, IO ())
-running actions hub switch restart = do
+running :: ActionState -> Hub -> IO () -> IO () -> (IO () -> IO ()) -> IO (MobileApp, IO ())
+running actions hub switch restart onUi = do
   let database = hubDatabase hub
       dir = hubDir hub
       sent = dir </> "sent"
-      nodesFile = dir </> "nodes.json"
       redraw = hubRedraw hub
+      toxcores = map Toxcore.engineToxcore (hubEngines hub)
   shownId <- Store.activeProfile database
   session <- sessionFor hub shownId
   writeIORef (hubShown hub) shownId
   let model = sessionModel session
       network = sessionNetwork session
       fire = sessionFire session
+      backing = do
+        current <- readMVar model
+        fire Back
+        when (restartsTox (sessionStarted session) current) restart
   -- Profiles may have changed while it wasn't shown.
   Store.profiles database >>= fire . ProfilesChanged
-  settings <- clientDevice . modelClient <$> readMVar model
   permissions <- newIORef (Nothing :: Maybe PermissionState)
   user <- newIORef (Nothing :: Maybe UserState)
   locating <- newIORef False
   picking <- newIORef ForFile
+  -- A .tox file waiting for its password.
+  locked <- newIORef (Nothing :: Maybe BS.ByteString)
+  -- A page before is being read.
+  paging <- newIORef False
   let stop = fire (Shown False)
+      -- Run reads of the database off the UI thread, and log failures.
+      background name act = void . forkNamed name $ try @SomeException act >>=
+        either (\err -> platformLog (Text.pack (name <> " failed: " <> displayException err))) pure
       -- A ringing call can't hide, so we stay with it.
-      switching next = readMVar model >>= \current -> case callPhase <$> clientCall (modelClient current) of
+      switching why next = readMVar model >>= \current -> case callPhase <$> clientCall (modelClient current) of
         Just Ringing -> fire (Notify "Not while a call rings") >> join (readIORef redraw)
-        _ -> next >>= \pid -> if pid == shownId then join (readIORef redraw)
-          else fire Leave >> Store.setActive database pid >> switch
+        _ -> background "htox switching" $ next >>= \pid -> if pid == shownId then join (readIORef redraw)
+          else platformLog ("Showing profile " <> profileTag pid <> ", " <> why) >> fire Leave >> Store.setActive database pid >> switch
   let withUser f = readIORef user >>= mapM_ f
       redraw' = join (readIORef redraw)
+      -- Import a .tox file as a profile, online at once, unless we have it
+      -- already.
+      taking bytes = opening bytes (importSave bytes)
+      opening bytes = \case
+        Left Encrypted -> writeIORef locked (Just bytes) >> fire (Open UnlockScreen) >> redraw'
+        Left WrongPassword -> fire (Notify "Wrong password") >> redraw'
+        Left NotAProfile -> fire (Notify "That isn't a Tox profile") >> redraw'
+        Right (known, imported) -> background "htox import" $ do
+          writeIORef locked Nothing
+          others <- mapM (Store.identity . Store.profileStore database . accountId) =<< Store.profiles database
+          if identitySecretKey known `elem` map identitySecretKey (catMaybes others)
+            then fire (Notify "hTox has that profile already") >> redraw'
+            else switching "imported" $ do
+              pid <- Store.newProfile database (Just known) (clientProfile imported)
+              Store.save (Store.profileStore database pid) initialClient imported
+              pure pid
       shareLocation = withUser $ \u -> requestPermission (userPermissionState u) PermissionLocation $ \case
         PermissionDenied -> fire (Notify "hTox may not use your location") >> redraw'
         PermissionGranted -> do
@@ -760,15 +960,20 @@ running actions hub switch restart = do
       takePicture = withUser $ \u -> requestPermission (userPermissionState u) PermissionCamera $ \case
         PermissionDenied -> fire (Notify "hTox may not use the camera") >> redraw'
         PermissionGranted -> capturePicture
-      attaching = withUser $ \u ->
+      attaching = withUser $ \u -> readMVar model >>= \current -> do
+        -- Groups only take files.
+        let choices = filter (\(name, _) -> name /= "Location" || not (inGroup current)) everything
         showBottomSheet (userBottomSheetState u) (BottomSheetConfig "Attach" (map fst choices)) $ \case
           BottomSheetItemSelected n | (_, chosen) : _ <- drop (fromIntegral n) choices -> chosen
           _ -> pure ()
         where
-          choices =
+          everything =
             [ ("Gallery", writeIORef picking ForPicture >> pickFiles "image/*")
             , ("Camera", writeIORef picking ForPicture >> takePicture)
             , ("File", writeIORef picking ForFile >> pickFiles "*/*"), ("Location", shareLocation) ]
+          inGroup current = case modelScreen current of
+            GroupChat _ -> True
+            _           -> False
   -- No call without the microphone, and no video without the camera. We
   -- redraw after the answer (Hatter doesn't).
   let allowing camera next = readIORef permissions >>= \case
@@ -783,7 +988,7 @@ running actions hub switch restart = do
                   next False >> join (readIORef redraw)
             | otherwise -> next False >> join (readIORef redraw)
   handlers <- runActionM actions $ do
-    back' <- createAction (fire Back)
+    back' <- createAction backing
     send <- createAction (getCurrentTime >>= fire . Send)
     openDrawer <- createAction (fire OpenDrawer)
     openProfile <- createAction (fire (Open ProfileScreen))
@@ -792,7 +997,10 @@ running actions hub switch restart = do
         BottomSheetItemSelected n | (_, screen') : _ <- drop (fromIntegral n) adding -> fire (Open screen') >> redraw'
         _ -> pure ()
     openChats <- createAction (fire (Open Contacts))
-    openCalls <- createAction (fire (Open CallsScreen))
+    openCalls <- createAction . background "htox calls" $ do
+      Store.calls (Store.profileStore database shownId) callsShown >>= fire . CallsLoaded
+      fire (Open CallsScreen)
+      redraw'
     allowFullScreen' <- createAction allowFullScreen
     applyProfile <- createAction (fire ApplyProfile)
     addFriend <- createAction (fire AddFriend)
@@ -801,13 +1009,13 @@ running actions hub switch restart = do
     attach <- createAction attaching
     openSettings <- createAction (fire (Open SettingsScreen))
     openProfiles <- createAction (fire (Open ProfilesScreen))
-    newProfile <- createAction (switching (Store.newProfile database Nothing (clientProfile initialClient)))
+    newProfile <- createAction (switching "new" (Store.newProfile database Nothing (clientProfile initialClient)))
     importProfile <- createAction (writeIORef picking ForProfile >> pickFiles "*/*")
     openBackup <- createAction (fire (Open BackupScreen))
     openDebug <- createAction (fire (Open DebugScreen))
     restoreBackup <- createAction (writeIORef picking ForBackup >> pickFiles "*/*")
     -- Written to our files, then copied where the user chooses.
-    backUp <- createAction $ do
+    backUp <- createAction . background "htox backup" $ do
       chosen <- Set.toList . modelBackup <$> readMVar model
       let path = dir </> "backup.sqlite"
       try @SomeException (Store.backUp database chosen path) >>= \case
@@ -817,11 +1025,10 @@ running actions hub switch restart = do
           fire (Notify "Couldn't back up the profiles") >> redraw'
         Right () -> do
           today <- utctDay <$> getCurrentTime
-          saveFile path ("htox-" <> Text.pack (show today) <> ".backup") "application/octet-stream"
+          onUi (saveFile path ("htox-" <> Text.pack (show today) <> ".backup") "application/octet-stream")
     -- Try these sizes until the PNG is small enough for Tox clients.
     pickAvatar <- createAction (pickPicture [256, 192, 128, 96, 64] Avatars.maxSize)
     removeAvatar <- createAction (fire (ClientEvent Client.RemoveAvatar))
-    -- Write it to our files, then copy it where the user chooses.
     -- The last 30 minutes of debug samples, copied where the user chooses.
     exportDebug <- createAction $ do
       now <- getCurrentTime
@@ -835,6 +1042,7 @@ running actions hub switch restart = do
       me <- Network.identityOf network
       forM_ (exportSave me (modelClient current)) $ \save -> do
         let path = dir </> "export.tox"
+        private path
         BS.writeFile path save
         saveFile path (profileNickname (clientProfile (modelClient current)) <> ".tox") "application/octet-stream"
     chooseAway <- createAction $ withUser $ \u ->
@@ -842,16 +1050,22 @@ running actions hub switch restart = do
         BottomSheetItemSelected n | away : _ <- drop (fromIntegral n) aways -> fire (ClientEvent (Client.SetAway away)) >> redraw'
         _ -> pure ()
     chooseAutoAccept <- createAction $ withUser $ \u ->
-      showBottomSheet (userBottomSheetState u) (BottomSheetConfig "Accept files without asking" (map fst autoAccepts)) $ \case
+      showBottomSheet (userBottomSheetState u) (BottomSheetConfig "Auto-accept files" (map fst autoAccepts)) $ \case
         BottomSheetItemSelected n | (_, size) : _ <- drop (fromIntegral n) autoAccepts -> fire (ClientEvent (Client.SetAutoAccept size)) >> redraw'
+        _ -> pure ()
+    chooseToxcore <- createAction $ withUser $ \u ->
+      showBottomSheet (userBottomSheetState u) (BottomSheetConfig "Tox library" (map toxcoreName toxcores)) $ \case
+        BottomSheetItemSelected n | toxcore : _ <- drop (fromIntegral n) toxcores ->
+          readMVar model >>= fire . ClientEvent . Client.SetDevice . (\d -> d { settingToxcore = toxcore }) . clientDevice . modelClient
+            >> redraw'
         _ -> pure ()
     let toggling f = createAction (readMVar model >>= fire . ClientEvent . Client.SetDevice . f . clientDevice . modelClient)
     toggleUdp <- toggling (\d -> d { settingUdp = not (settingUdp d) })
     toggleIpv6 <- toggling (\d -> d { settingIpv6 = not (settingIpv6 d) })
     toggleLan <- toggling (\d -> d { settingLan = not (settingLan d) })
     toggleStay <- toggling (\d -> d { settingStay = not (settingStay d) })
-    toggleFormats <- Map.fromList <$> traverse
-      (\f -> (,) (Formats.formatKey f) <$> createAction (fire (ClientEvent (Client.ToggleFormat (Formats.formatKey f))))) Formats.formats
+    toggleTyping <- createAction $
+      readMVar model >>= fire . ClientEvent . Client.SetTypingIndicators . not . settingTyping . clientAccount . modelClient
     openProxy <- createAction (fire (Open ProxyScreen))
     proxyKinds <- (,,,)
       <$> createAction (fire (ProxyKindChosen Nothing))
@@ -860,16 +1074,10 @@ running actions hub switch restart = do
       <*> createAction (fire (ProxyKindChosen (Just Tox.GatewayProxy)))
     proxyHost <- createOnChange (fire . ProxyHostChanged)
     proxyPort <- createOnChange (fire . ProxyPortChanged)
-    -- Tox only takes a proxy at the start, so restart (not during a call).
-    applyProxy <- createAction $ do
-      before <- settingProxy . clientDevice . modelClient <$> readMVar model
-      fire ApplyProxy
-      current <- readMVar model
-      if settingProxy (clientDevice (modelClient current)) == before || isJust (clientCall (modelClient current))
-        then redraw'
-        else restart
-    draft <- createOnChange (fire . DraftChanged)
+    applyProxy <- createAction (fire ApplyProxy >> redraw')
+    draft <- createOnChange (\text -> getCurrentTime >>= fire . DraftChanged text)
     nickname <- createOnChange (fire . NicknameChanged)
+    deviceName <- createOnChange (fire . DeviceNameChanged)
     status <- createOnChange (fire . StatusChanged)
     address <- createOnChange (fire . AddressChanged)
     request <- createOnChange (fire . RequestChanged)
@@ -892,20 +1100,25 @@ running actions hub switch restart = do
     returnToCall <- createAction $ readIORef (hubCall hub) >>= mapM_ (\(pid, _) -> do
       sessions <- readMVar (hubSessions hub)
       forM_ (Map.lookup pid sessions) (`sessionFire` ShowCall)
-      switching (pure pid))
-    -- At the start of what the open chat has, the page before it.
+      switching "for its call" (pure pid))
+    -- Near the start of what the open chat has, the page before it, one at
+    -- a time.
     scrolled <- createOnScroll $ \position -> do
-      fire (ScrolledAway (position /= ListEnd))
-      when (position == ListStart) $ readMVar model >>= mapM_ (\(chat, oldest) ->
-        Store.older (Store.profileStore database shownId) chat oldest >>= fire . ClientEvent) . pageBefore
+      fire (ScrolledAway (position `elem` [ListStart, ListMiddle]))
+      when (position `elem` [ListStart, ListBoth]) $ readMVar model >>= \current ->
+        forM_ (pageBefore current) $ \(chat, oldest) -> pagingIn hub chat (shownIn current chat)
+          >> if isJust (clientLinked (modelClient current))
+          then fire (ClientEvent (Client.WantEarlier chat))
+          else atomicModifyIORef' paging (True,) >>= \busy -> unless busy . background "htox page" $
+            (Store.older (Store.profileStore database shownId) chat oldest >>= fire . ClientEvent >> redraw')
+              `finally` writeIORef paging False
     jump <- createAction (fire JumpToEnd)
     unselect <- createAction (fire Unselect)
-    let selected f = readMVar model >>= \current -> case modelScreen current of
-          Chat cid -> f current cid (Set.toList (modelSelected current))
-          _        -> pure ()
-    copySelected <- createAction $ selected $ \current cid is ->
-      copyToClipboard (copiedText (modelClient current) cid is) >> fire Unselect
-    forwardSelected <- createAction $ selected $ \_ cid is -> fire (Open (Forward cid is))
+    let selected f = readMVar model >>= \current ->
+          forM_ (openChat current) $ \chat -> f current chat (Set.toList (modelSelected current))
+    copySelected <- createAction $ selected $ \current chat is ->
+      copyToClipboard (copiedText (modelClient current) chat is) >> fire Unselect
+    forwardSelected <- createAction $ selected $ \_ chat is -> fire (Open (Forward chat is))
     cancelReply <- createAction (fire CancelReply)
     password <- createOnChange (fire . PasswordChanged)
     topic <- createOnChange (fire . TopicEdited)
@@ -920,15 +1133,29 @@ running actions hub switch restart = do
     groupPassword <- createOnChange (fire . GroupPasswordEdited)
     applyGroupSettings <- createAction (fire ApplyGroupSettings)
     openLink <- createAction (fire (Open LinkScreen))
+    openDevices <- createAction (fire (Open DevicesScreen))
+    -- A new code, which stops working after a while.
+    pairDevice <- createAction $ do
+      code <- Text.decodeUtf8 . Base16.encode <$> randomByteString 16
+      now <- getCurrentTime
+      fire (ClientEvent (Client.Pair code now))
+      void . forkNamed "htox pairing code" $ do
+        threadDelay (floor (Home.pairingTime * 1000000))
+        fire (ClientEvent (Client.Unpair code)) >> redraw'
+    copyPairing <- createAction (readMVar model >>= mapM_ copyToClipboard . pairingLink)
     linkEdited <- createOnChange (fire . LinkEdited)
+    -- Deriving the key takes a moment.
+    unlock <- createAction $ readMVar model >>= \current -> readIORef locked >>= mapM_ (\bytes ->
+      void . forkNamed "htox profile unlocking" $
+        opening bytes =<< evaluate (importSave =<< unlockSave (modelPassword current) bytes))
     -- New profile for the linked account, online at once.
     link <- createAction $ readMVar model >>= \current ->
       case (linkError (modelLink current), Pairing.parseLink (modelLink current)) of
         (Nothing, Just pairing) -> do
           now <- getCurrentTime
-          switching (Store.newLinkedProfile database (Pairing.linkAddress pairing) (Pairing.requestMessage pairing) now)
+          switching "new linked" (Store.newLinkedProfile database (Pairing.linkAddress pairing) (Pairing.requestMessage pairing) now)
         (why, _) -> fire (Notify (fromMaybe "That isn't a pairing link" why)) >> redraw'
-    pure $ \perContact perMessage perProfile perGroup perInvite perInviting perMember perStaged -> Handlers
+    pure $ \perContact perMessage perEntry perProfile perGroup perInvite perInviting perMember perStaged perGroupFile perDevice -> Handlers
       { hBack = back'
       , hSend = send
       , hOpenDrawer = openDrawer
@@ -942,9 +1169,12 @@ running actions hub switch restart = do
       , hAddFriend = addFriend
       , hCopyToxId = copyToxId
       , hAttach = attach
-      , hTapMessage = \cid i -> let (tap, _, _) = perMessage Map.! (cid, i) in tap
-      , hHoldMessage = \cid i -> let (_, hold, _) = perMessage Map.! (cid, i) in hold
-      , hCancelFile = \cid i -> let (_, _, cancel) = perMessage Map.! (cid, i) in cancel
+      , hTapMessage = \cid i -> let (tap, _, _, _) = perMessage Map.! (cid, i) in tap
+      , hHoldMessage = \cid i -> let (_, hold, _, _) = perMessage Map.! (cid, i) in hold
+      , hTapEntry = \gid i -> fst (perEntry Map.! (gid, i))
+      , hHoldEntry = \gid i -> snd (perEntry Map.! (gid, i))
+      , hCancelFile = \cid i -> let (_, _, cancel, _) = perMessage Map.! (cid, i) in cancel
+      , hSendAgain = \cid i -> let (_, _, _, again) = perMessage Map.! (cid, i) in again
       , hUnselect = unselect
       , hCopySelected = copySelected
       , hForwardSelected = forwardSelected
@@ -971,8 +1201,9 @@ running actions hub switch restart = do
       , hToggleIpv6 = toggleIpv6
       , hToggleLan = toggleLan
       , hToggleStay = toggleStay
-      , hToggleFormat = (toggleFormats Map.!)
+      , hToggleTyping = toggleTyping
       , hOpenProxy = openProxy
+      , hChooseToxcore = chooseToxcore
       , hProxyKind = \case
           Nothing               -> let (none, _, _, _) = proxyKinds in none
           Just Tox.Socks5Proxy  -> let (_, socks, _, _) = proxyKinds in socks
@@ -988,10 +1219,13 @@ running actions hub switch restart = do
       , hDetails = caDetails . perContact
       , hMuteChat = caMute . perContact
       , hDelete = caDelete . perContact
+      , hHoldChat = caHold . perContact
       , hCopyKey = caCopyKey . perContact
       , hPictures = caPictures . perContact
+      , hHideAfterZero = caHideZero . perContact
       , hDraft = draft
       , hNickname = nickname
+      , hDeviceName = deviceName
       , hStatus = status
       , hAddress = address
       , hRequest = request
@@ -1012,6 +1246,7 @@ running actions hub switch restart = do
       , hMuteGroup = gaMute . perGroup
       , hLeaveGroup = gaLeave . perGroup
       , hDeleteGroup = gaDelete . perGroup
+      , hHoldGroup = gaHold . perGroup
       , hCopyChatId = gaCopyId . perGroup
       , hOpenInvite = \cid gid -> iaOpen (perInvite (cid, gid))
       , hJoin = \cid gid -> iaJoin (perInvite (cid, gid))
@@ -1029,10 +1264,13 @@ running actions hub switch restart = do
       , hInviteFriends = gaInvite . perGroup
       , hInviteFriend = curry perInviting
       , hMember = curry perMember
+      , hGroupFile = \gid fid -> perGroupFile (gid, fid, False)
+      , hPauseGroupFile = \gid fid -> perGroupFile (gid, fid, True)
       , hEndPrivate = endPrivate
       , hGroupSettings = gaSettings . perGroup
       , hPrivacy = gaPrivacy . perGroup
       , hTopicLock = gaTopicLock . perGroup
+      , hGroupPictures = gaPictures . perGroup
       , hVoice = gaVoice . perGroup
       , hRelayBot = gaRelayBot . perGroup
       , hStopRelay = gaStopRelay . perGroup
@@ -1042,6 +1280,11 @@ running actions hub switch restart = do
       , hOpenLink = openLink
       , hLinkEdited = linkEdited
       , hLink = link
+      , hUnlock = unlock
+      , hOpenDevices = openDevices
+      , hPairDevice = pairDevice
+      , hCopyPairing = copyPairing
+      , hRemoveDevice = perDevice
       }
   let redrawn = join (readIORef redraw)
       muting cid = do
@@ -1085,6 +1328,23 @@ running actions hub switch restart = do
                 fire (ClientEvent (Client.MuteGroup gid ((`addUTCTime` from) <$> for))) >> redrawn
               _ -> pure ()
           Nothing -> pure ()
+      -- For a friend's chat or a group.
+      choosingPictures sendIn = withUser $ \u ->
+        let ways = ("As they are", Nothing) : [ ("As " <> formatName f, Just (formatKey f)) | f <- pictureFormats ]
+        in showBottomSheet (userBottomSheetState u) (BottomSheetConfig "Send pictures" (map fst ways)) $ \case
+             BottomSheetItemSelected n | (_, way) : _ <- drop (fromIntegral n) ways -> fire (ClientEvent (sendIn way)) >> redrawn
+             _ -> pure ()
+      leavingGroup gid = do
+        kind <- maybe "group" (kindName . groupKind) . Map.lookup gid . clientGroups . modelClient <$> readMVar model
+        asking ("Leave the " <> kind <> "?") "Its chat stays here. To join again, ask for a new invite."
+          "Leave" (ClientEvent (Client.LeaveGroup gid))
+      deletingGroup gid = asking "Delete the chat?" "Its messages go too, and you leave the group if you're in it."
+        "Delete" (ClientEvent (Client.DeleteGroup gid))
+      -- A chat's menu in the chat list.
+      holding title choices = withUser $ \u ->
+        showBottomSheet (userBottomSheetState u) (BottomSheetConfig title (map fst choices)) $ \case
+          BottomSheetItemSelected n | (_, chosen) : _ <- drop (fromIntegral n) choices -> chosen
+          _ -> pure ()
       asking title message yes event = withUser $ \u ->
         showDialog (userDialogState u) DialogConfig
           { dcTitle = title, dcMessage = message, dcButton1 = yes, dcButton2 = Just "Cancel", dcButton3 = Nothing } $ \case
@@ -1098,12 +1358,8 @@ running actions hub switch restart = do
             <$> createAction (fire (Open (GroupChat gid)))
             <*> createAction (fire (Open (GroupDetails gid)))
             <*> createAction (mutingGroup gid)
-            <*> createAction (do
-                  kind <- maybe "group" (kindName . groupKind) . Map.lookup gid . clientGroups . modelClient <$> readMVar model
-                  asking ("Leave the " <> kind <> "?") "Its chat stays here. To join again, ask for a new invite."
-                    "Leave" (ClientEvent (Client.LeaveGroup gid)))
-            <*> createAction (asking "Delete the chat?" "Its messages go too, and you leave the group if you're in it."
-                                "Delete" (ClientEvent (Client.DeleteGroup gid)))
+            <*> createAction (leavingGroup gid)
+            <*> createAction (deletingGroup gid)
             <*> createAction (copyToClipboard chat)
             <*> createAction (fire (Open (TopicScreen gid)))
             <*> createAction (fire (ClientEvent (Client.ToggleMentions gid)))
@@ -1127,6 +1383,14 @@ running actions hub switch restart = do
                         fire (ClientEvent (Client.ChooseRelayBot gid (Just (memberKey m)))) >> redrawn
                       _ -> pure ())
             <*> createAction (fire (ClientEvent (Client.ChooseRelayBot gid Nothing)))
+            <*> createAction (choosingPictures (Client.SendGroupPictures gid))
+            <*> createAction (do
+                  now <- getCurrentTime
+                  g <- Map.lookup gid . clientGroups . modelClient <$> readMVar model
+                  forM_ g $ \g' -> holding (groupLabel g') $
+                    (if groupMuted now g' then "Unmute notifications" else "Mute notifications", mutingGroup gid)
+                    : [ ("Leave " <> kindName (groupKind g'), leavingGroup gid) | groupPhase g' `elem` [Joining, InGroup] ]
+                    ++ [("Delete chat", deletingGroup gid)])
           modifyIORef' groupsMade (Map.insert gid these)
           pure these
   invitesMade <- newIORef Map.empty
@@ -1139,6 +1403,14 @@ running actions hub switch restart = do
         Nothing -> do
           this <- runActionM actions (createAction (fire (ClientEvent (Client.Unstage cid k))))
           modifyIORef' unstagingMade (Map.insert at this)
+          pure this
+  -- Per file shared in a group, downloading it or pausing that.
+  groupFilesMade <- newIORef Map.empty
+  let groupFileFor at@(gid, fid, pausing) = readIORef groupFilesMade >>= \known -> case Map.lookup at known of
+        Just this -> pure this
+        Nothing -> do
+          this <- runActionM actions (createAction (fire (ClientEvent ((if pausing then Client.PauseGroupFile else Client.DownloadGroupFile) gid fid))))
+          modifyIORef' groupFilesMade (Map.insert at this)
           pure this
   -- Per member, offering what we may do to them now.
   membersMade <- newIORef Map.empty
@@ -1193,12 +1465,14 @@ running actions hub switch restart = do
               <*> createAction (allowing False (\allowed -> do
                     fire (Open (Chat cid))
                     getCurrentTime >>= \now -> fire (StartCall now allowed)))
-              <*> createAction (withUser $ \u ->
-                    let ways = ("As they are", Nothing) : [ ("As " <> formatName f, Just (formatKey f)) | f <- pictureFormats ]
-                    in showBottomSheet (userBottomSheetState u) (BottomSheetConfig "Send pictures" (map fst ways)) $ \case
-                         BottomSheetItemSelected n | (_, way) : _ <- drop (fromIntegral n) ways ->
-                           fire (ClientEvent (Client.SendPictures cid way)) >> redrawn
-                         _ -> pure ())
+              <*> createAction (choosingPictures (Client.SendPictures cid))
+              <*> createAction (fire (ClientEvent (Client.ToggleHideAfterZero cid)))
+              <*> createAction (do
+                    now <- getCurrentTime
+                    contact <- Map.lookup cid . clientContacts . modelClient <$> readMVar model
+                    forM_ contact $ \c -> holding (contactLabel cid c)
+                      [ (if muted now c then "Unmute notifications" else "Mute notifications", muting cid)
+                      , ("Delete contact", deleting cid) ])
             modifyIORef' made (Map.insert cid these)
             pure these
   -- Per message, once shown. A tap selects while others are selected, or
@@ -1209,13 +1483,17 @@ running actions hub switch restart = do
         case Map.lookup ref known of
           Just these -> pure these
           Nothing -> do
-            let message current = Map.lookup cid (clientContacts (modelClient current)) >>= find ((== i) . messageId) . contactMessages
-            these <- runActionM actions $ (,,)
+            let message current = do
+                  contact <- Map.lookup cid (clientContacts (modelClient current))
+                  m <- find ((== i) . messageId) (contactMessages contact)
+                  pure (shownMessage contact m, m)
+                chat = Client.FriendChat cid
+            these <- runActionM actions $ (,,,)
               <$> createAction (do
                 current <- readMVar model
                 if not (Set.null (modelSelected current)) then fire (Select i)
-                else forM_ (message current) $ \m -> do
-                 forM_ (location (messageText m)) $ \(latitude, longitude) ->
+                else forM_ (message current) $ \(text, m) -> do
+                 forM_ (location text) $ \(latitude, longitude) ->
                    when (isNothing (messageFile m)) $ openUri (mapsUri latitude longitude)
                  forM_ (messageFile m) $ \file -> case attachmentState file of
                   Complete                      -> openFile (attachmentPath file)
@@ -1223,21 +1501,54 @@ running actions hub switch restart = do
                   _                             -> pure ())
               <*> createAction (do
                 current <- readMVar model
-                forM_ (message current) $ \m -> do
+                forM_ (message current) $ \(text, m) -> do
                   let call = isJust (messageCall m)
                       choices =
                         [ ("Open " <> written, openUri uri)
-                        | not call, isNothing (messageFile m), (written, uri) <- take 3 (findLinks (messageText m)) ]
+                        | not call, isNothing (messageFile m), (written, uri) <- take 3 (findLinks text) ]
                         ++ [("Reply", fire (Reply i)) | not call]
-                        ++ [("Forward", fire (Open (Forward cid [i]))) | forwardable m]
-                        ++ [("Copy", copyToClipboard (copiedText (modelClient current) cid [i])) | not call]
-                        ++ [("Select", fire (Select i)), ("Info", fire (Open (MessageInfo cid i)))]
+                        ++ [("Forward", fire (Open (Forward chat [i]))) | forwardable m]
+                        ++ [("Copy", copyToClipboard (copiedText (modelClient current) chat [i])) | not call]
+                        ++ [("Select", fire (Select i)), ("Info", fire (Open (MessageInfo chat i)))]
                   readIORef user >>= mapM_ (\u ->
                     showBottomSheet (userBottomSheetState u) (BottomSheetConfig "Message" (map fst choices)) $ \case
                       BottomSheetItemSelected n | (_, chosen) : _ <- drop (fromIntegral n) choices -> chosen >> redrawn
                       _ -> pure ()))
               <*> createAction (fire (ClientEvent (Client.Cancel cid i)))
+              <*> createAction (fire (ClientEvent (Client.SendAgain cid i)))
             modifyIORef' messageActions (Map.insert ref these)
+            pure these
+  -- Per group message, as for a friend's. Only what members wrote.
+  entryActions <- newIORef Map.empty
+  let entryAction ref@(gid, i) = do
+        known <- readIORef entryActions
+        case Map.lookup ref known of
+          Just these -> pure these
+          Nothing -> do
+            let chat = Client.GroupChat gid
+                entry current = find ((== i) . entryId) . groupEntries =<< Map.lookup gid (clientGroups (modelClient current))
+            these <- runActionM actions $ (,)
+              <$> createAction (do
+                current <- readMVar model
+                unless (Set.null (modelSelected current)) (fire (Select i)))
+              <*> createAction (do
+                current <- readMVar model
+                forM_ (entry current) $ \e -> forM_ (entryText e) $ \text -> do
+                  -- An answer may go to everyone, so not to what was private.
+                  let public = case entryWhat e of
+                        Said {} -> True
+                        _       -> False
+                      choices =
+                        [ ("Open " <> written, openUri uri) | (written, uri) <- take 3 (findLinks text) ]
+                        ++ [ ("Reply", fire (Reply i)) | public ]
+                        ++ [ ("Forward", fire (Open (Forward chat [i])))
+                           , ("Copy", copyToClipboard (copiedText (modelClient current) chat [i]))
+                           , ("Select", fire (Select i)), ("Info", fire (Open (MessageInfo chat i))) ]
+                  readIORef user >>= mapM_ (\u ->
+                    showBottomSheet (userBottomSheetState u) (BottomSheetConfig "Message" (map fst choices)) $ \case
+                      BottomSheetItemSelected n | (_, chosen) : _ <- drop (fromIntegral n) choices -> chosen >> redrawn
+                      _ -> pure ()))
+            modifyIORef' entryActions (Map.insert ref these)
             pure these
   device <- getDeviceInfo
   -- Identicons, made once at the largest size we show.
@@ -1276,13 +1587,30 @@ running actions hub switch restart = do
               b' <- evaluate b
               atomicModifyIORef' decoded ((, ()) . Map.insert path (Just b')) >> join (readIORef redraw)
         pure (join (Map.lookup path known))
+  -- Removing each of the account's devices, after asking.
+  deviceActions <- newIORef Map.empty
+  let deviceActionFor cid = readIORef deviceActions >>= \known -> case Map.lookup cid known of
+        Just this -> pure this
+        Nothing -> do
+          this <- runActionM actions $ createAction $ withUser $ \u ->
+            showDialog (userDialogState u) DialogConfig
+              { dcTitle = "Remove this device?"
+              , dcMessage = "It stops getting this profile's chats. Link it again to have them back."
+              , dcButton1 = "Remove"
+              , dcButton2 = Just "Cancel"
+              , dcButton3 = Nothing
+              } $ \case
+                DialogButton1 -> fire (ClientEvent (Client.RemoveDevice cid)) >> redrawn
+                _ -> pure ()
+          modifyIORef' deviceActions (Map.insert cid this)
+          pure this
   -- Per account: switch to it, delete it, and choose it for a backup.
   profileActions <- newIORef Map.empty
   let profileActionsFor pid = readIORef profileActions >>= \known -> case Map.lookup pid known of
         Just these -> pure these
         Nothing -> do
           these <- runActionM actions $ (,,)
-            <$> createAction (switching (pure pid))
+            <$> createAction (switching "chosen in the drawer" (pure pid))
             <*> createAction (withUser $ \u -> do
                   name <- maybe "this profile" accountName . find ((== pid) . accountId) . modelProfiles <$> readMVar model
                   showDialog (userDialogState u) DialogConfig
@@ -1292,7 +1620,7 @@ running actions hub switch restart = do
                     , dcButton2 = Just "Cancel"
                     , dcButton3 = Nothing
                     } $ \case
-                      DialogButton1 -> do
+                      DialogButton1 -> background "htox delete" $ do
                         goOffline hub pid
                         Store.deleteProfile database pid
                         Store.profiles database >>= fire . ProfilesChanged
@@ -1301,24 +1629,12 @@ running actions hub switch restart = do
             <*> createAction (fire (ToggleBackup pid))
           modifyIORef' profileActions (Map.insert pid these)
           pure these
-      -- Import a .tox file as a profile, online at once, unless we have it
-      -- already.
       taken path = do
         bytes <- BS.readFile path
         void (try @IOException (removeFile path >> removeDirectory (takeDirectory path)))
-        case importSave bytes of
-          Left Encrypted -> fire (Notify "Profiles saved with a password can't be taken yet") >> redrawn
-          Left NotAProfile -> fire (Notify "That isn't a Tox profile") >> redrawn
-          Right (known, imported) -> do
-            others <- mapM (Store.identity . Store.profileStore database . accountId) =<< Store.profiles database
-            if identitySecretKey known `elem` map identitySecretKey (catMaybes others)
-              then fire (Notify "hTox has that profile already") >> redrawn
-              else switching $ do
-                pid <- Store.newProfile database (Just known) (clientProfile imported)
-                Store.save (Store.profileStore database pid) initialClient imported
-                pure pid
+        taking bytes
       -- Restore the backup's profiles we don't have, online at once.
-      restored path = do
+      restored path = background "htox restore" $ do
         result <- try @SomeException (Store.restore database path)
         void (try @IOException (removeFile path >> removeDirectory (takeDirectory path)))
         case result of
@@ -1339,7 +1655,7 @@ running actions hub switch restart = do
             pid = fromMaybe shownId whose
         sessions <- readMVar (hubSessions hub)
         forM_ (Map.lookup pid sessions) $ \s -> f pid s key'
-      showing pid = if pid == shownId then join (readIORef redraw) else switching (pure pid)
+      showing why pid = if pid == shownId then join (readIORef redraw) else switching why (pure pid)
   -- Only made again when the Tox ID changes.
   qr <- newIORef (Text.empty, BS.empty)
   let qrOf address = atomicModifyIORef' qr $ \known@(shown, picture) ->
@@ -1349,15 +1665,16 @@ running actions hub switch restart = do
   pure (MobileApp
     { maContext = loggingMobileContext
         { onBack = readMVar model >>= \current ->
-            if isJust (back current) then True <$ fire Back else pure False
+            if isJust (back current) then True <$ backing else pure False
         , onLifecycle = \case
             -- Also when back from the full screen setting.
             Start -> fullScreenAllowed >>= fire . FullScreenChecked >> fire (Shown True)
-            Stop -> fire (Shown False)
+            -- The system may end hTox without a word from here on.
+            Stop -> fire (Shown False) >> Store.flush database
             _ -> pure ()
-        , onNotificationOpened = \key -> forProfile key $ \pid s key' -> case notificationOf key' of
+        , onNotificationOpened = \key -> platformLog ("Notification opened: " <> key) >> forProfile key (\pid s key' -> case notificationOf key' of
             -- The call screen.
-            Nothing -> showing pid
+            Nothing -> showing "for the call's notification" pid
             Just opened -> do
               client <- modelClient <$> readMVar (sessionModel s)
               let known = case opened of
@@ -1365,13 +1682,13 @@ running actions hub switch restart = do
                     GroupChat gid        -> Map.member gid (clientGroups client)
                     InviteScreen cid gid -> Map.member (cid, gid) (clientInvites client)
                     _                    -> True
-              when known $ sessionFire s (Open opened) >> showing pid
+              when known $ sessionFire s (Open opened) >> showing "for a notification" pid)
         , onCallButton = \key button -> forProfile key $ \pid s key' -> when (key' == callNotification) $ do
             call <- clientCall . modelClient <$> readMVar (sessionModel s)
             forM_ call $ \c -> case button of
               Answer -> allowing (callPeerVideo c) $ \allowed -> do
                 now <- getCurrentTime
-                sessionFire s (ClientEvent (Client.AnswerCall now allowed)) >> showing pid
+                sessionFire s (ClientEvent (Client.AnswerCall now allowed)) >> showing "to answer a call" pid
               Decline -> getCurrentTime >>= sessionFire s . ClientEvent . Client.HangUp >> join (readIORef redraw)
               End -> getCurrentTime >>= sessionFire s . ClientEvent . Client.HangUp >> join (readIORef redraw)
         , onPicturePicked = fire . ClientEvent . Client.SetAvatar
@@ -1390,8 +1707,9 @@ running actions hub switch restart = do
               let shrinkable = chosen == ForPicture && map toLower (takeExtension path) /= ".gif"
                   way = case modelScreen current of
                     Chat cid -> pictureFormat =<< contactPictures =<< Map.lookup cid (clientContacts (modelClient current))
+                    GroupChat gid -> pictureFormat =<< groupPictures =<< Map.lookup gid (clientGroups (modelClient current))
                     _        -> Nothing
-                  attach p name size = fire (Attach p name size fileId) >> redrawn
+                  attach p name size = fire (Attach now p name size fileId) >> redrawn
                   original = attach path (pickedName picked) (fromInteger (pickedSize picked))
                   instead extension write = do
                     let converted = dropExtension path <> extension
@@ -1420,15 +1738,8 @@ running actions hub switch restart = do
         writeIORef redraw (userRequestRedraw state)
         writeIORef permissions (Just (userPermissionState state))
         writeIORef user (Just state)
-        first <- not <$> atomicModifyIORef' (hubFetched hub) (True,)
-        -- Once we have a screen to fetch with.
-        when (first && isNothing (settingProxy settings)) $ performRequest (userHttpState state) (HttpRequest HttpGet nodesUrl [] BS.empty) $ \case
-          Right response | hrStatusCode response == 200, Just nodes <- readNodes (hrRespBody response) -> do
-            BS.writeFile nodesFile (hrRespBody response)
-            writeIORef (hubNodes hub) nodes
-            readMVar (hubSessions hub) >>= mapM_ ((`Network.useNodes` nodes) . sessionNetwork)
-          other -> platformLog ("No nodes fetched: " <> Text.pack (either show (show . hrStatusCode) other))
         current <- readMVar model
+        writeIORef (hubDrawn hub) ((\chat -> (chat, shownIn current chat)) <$> openChat current)
         let client = modelClient current
             contactIds = Map.keys (clientContacts client) ++ Map.keys (clientRequests client)
         perContact <- Map.fromList <$> traverse (\cid -> (,) cid <$> actionsFor cid) contactIds
@@ -1436,6 +1747,10 @@ running actions hub switch restart = do
           [ (cid, i) | Chat cid <- [modelScreen current]
                      , contact <- maybe [] pure (Map.lookup cid (clientContacts client))
                      , i <- map messageId (contactMessages contact) ]
+        perEntry <- Map.fromList <$> traverse (\ref -> (,) ref <$> entryAction ref)
+          [ (gid, entryId e) | GroupChat gid <- [modelScreen current]
+                             , g <- maybe [] pure (Map.lookup gid (clientGroups client))
+                             , e <- groupEntries g, isJust (entryText e) ]
         perGroup <- Map.fromList <$> traverse (\gid -> (,) gid <$> groupActionsFor gid) (Map.keys (clientGroups client))
         perInvite <- Map.fromList <$> traverse (\at -> (,) at <$> inviteActionsFor at) (Map.keys (clientInvites client))
         perStaged <- Map.fromList <$> traverse (\at -> (,) at <$> unstagingFor at)
@@ -1444,9 +1759,17 @@ running actions hub switch restart = do
         perMember <- Map.fromList <$> traverse (\at -> (,) at <$> memberFor at)
           [ (gid, n) | GroupDetails gid <- [modelScreen current]
                      , g <- maybe [] pure (Map.lookup gid (clientGroups client)), n <- Map.keys (groupMembers g) ]
+        perGroupFile <- Map.fromList <$> traverse (\at -> (,) at <$> groupFileFor at)
+          [ (gid, groupFileId file, pausing) | GroupChat gid <- [modelScreen current]
+                                             , g <- maybe [] pure (Map.lookup gid (clientGroups client))
+                                             , GroupEntry _ (SharedFile _ file _) _ <- groupEntries g, pausing <- [False, True] ]
         perInviting <- Map.fromList <$> traverse (\at -> (,) at <$> invitingFor at)
           [ (gid, cid) | InviteFriendsScreen gid <- [modelScreen current]
                        , (cid, c) <- Map.toList (clientContacts client), contactOnline c ]
+        perDevice <- Map.fromList <$> traverse (\cid -> (,) cid <$> deviceActionFor cid)
+          [ ContactId (Text.toUpper (Text.decodeUtf8 (Base16.encode pk)))
+          | DevicesScreen <- [modelScreen current], Just home <- [clientHome client]
+          , Sync.PublicKey pk <- Map.keys (Home.devices home) ]
         -- The other profiles, for the drawer. A linked one has no name until
         -- its account's events say it.
         summaries <- readIORef (hubSummaries hub)
@@ -1472,7 +1795,9 @@ running actions hub switch restart = do
                               , Just png <- [(`Map.lookup` clientAvatars client) =<< contactAvatar c] ]
               ++ [ (summaryKey summary, png) | (_, summary) <- others, Just png <- [summaryAvatar summary] ]
             keys = Map.union pictures identicons
-        code <- qrOf (profileToxId (clientProfile client))
+        -- The pairing link where it's shown, otherwise the Tox ID.
+        code <- qrOf (maybe (profileToxId (clientProfile client)) (Text.drop (Text.length "tox:"))
+                        (pairingLink current <* guard (modelScreen current == DevicesScreen)))
         sizes <- traverse sizeOf $ Map.fromList $
           [ (attachmentPath a, attachmentPath a)
           | Chat cid <- [modelScreen current], c <- maybe [] pure (Map.lookup cid (clientContacts client))
@@ -1481,6 +1806,10 @@ running actions hub switch restart = do
           -- And staged ones.
           ++ [ (path, path) | Chat cid <- [modelScreen current]
                             , StagedFile path _ _ _ <- Map.findWithDefault [] cid (clientStaged client) ]
+          -- And files shared in the group, once they're here.
+          ++ [ (attachmentPath a, attachmentPath a)
+             | GroupChat gid <- [modelScreen current], g <- maybe [] pure (Map.lookup gid (clientGroups client))
+             , GroupEntry _ (SharedFile _ file _) _ <- groupEntries g, Just a <- [groupFileData file], attachmentState a == Complete ]
         bitmaps <- Map.traverseWithKey (\path _ -> decodedOf path) (Map.filterWithKey (\path _ -> isQoi path) sizes)
         dark <- isDarkMode
         clock24 <- is24HourClock
@@ -1489,9 +1818,10 @@ running actions hub switch restart = do
         elsewhere <- readIORef (hubCall hub) >>= \case
           Just (pid, c) | pid /= shownId -> pure (Just c)
           _                              -> pure Nothing
+        -- Read on each draw: a window's width changes.
+        width <- diScreenWidth <$> getDeviceInfo
         let env = Env
-              { envTheme = theme (diScreenDensity device)
-                  (fromIntegral (diScreenWidth device)) dark
+              { envTheme = theme (diScreenDensity device) (fromIntegral width) dark
               , envNow = now
               , envZone = zone
               , envAvatar = \key -> Map.findWithDefault BS.empty key keys
@@ -1499,9 +1829,13 @@ running actions hub switch restart = do
               , envClock24 = clock24
               , envElsewhere = elsewhere
               , envOthers = others
+              , envSchema = Store.schemaVersion
+              , envGraphics = diGraphics device
               , envPictureSize = \path -> Map.findWithDefault Nothing path sizes
               , envDecoded = \path -> join (Map.lookup path bitmaps)
+              , envToxcores = toxcores
+              , envToxcore = settingToxcore (sessionStarted session)
               }
         perProfile <- Map.fromList <$> traverse (\a -> (,) (accountId a) <$> profileActionsFor (accountId a)) (modelProfiles current)
-        pure $ view env (handlers (perContact Map.!) perMessage (perProfile Map.!) (perGroup Map.!) (perInvite Map.!) (perInviting Map.!) (perMember Map.!) (perStaged Map.!)) current
+        pure $ view env (handlers (perContact Map.!) perMessage perEntry (perProfile Map.!) (perGroup Map.!) (perInvite Map.!) (perInviting Map.!) (perMember Map.!) (perStaged Map.!) (perGroupFile Map.!) (perDevice Map.!)) current
     }, stop)
